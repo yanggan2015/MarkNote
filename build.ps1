@@ -52,14 +52,15 @@ Get-Item "$out\$exe" | Select-Object Name, Length, LastWriteTime | Format-List
 
 if ($Dist) {
     $ver = (Get-Item "$out\MarkNote.exe").VersionInfo.ProductVersion
-    $dist = Join-Path $root "dist\MarkNote-$ver"
-    if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path "$dist\web" | Out-Null
-    Copy-Item "$out\MarkNote.exe", "$out\MarkNote-slim.exe" $dist -Force
-    Copy-Item "$webOut\*" "$dist\web" -Force
-    Copy-Item (Join-Path $root "dist\README.txt") "$dist\README.txt" -Force -ErrorAction SilentlyContinue
+    if ($ver -match '^(\d+\.\d+\.\d+)\.0$') { $ver = $Matches[1] }
+    $distDir = Join-Path $root "dist\MarkNote-$ver"
+    if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path "$distDir\web" | Out-Null
+    Copy-Item "$out\MarkNote.exe", "$out\MarkNote-slim.exe" $distDir -Force
+    Copy-Item "$webOut\*" "$distDir\web" -Force
+    Copy-Item (Join-Path $root "dist\README.txt") "$distDir\README.txt" -Force -ErrorAction SilentlyContinue
     $zip = Join-Path $root "dist\MarkNote-$ver-win64.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
-    Compress-Archive -Path "$dist\*" -DestinationPath $zip -Force
+    Compress-Archive -Path "$distDir\*" -DestinationPath $zip -Force
     Write-Host "packaged: $zip"
 }

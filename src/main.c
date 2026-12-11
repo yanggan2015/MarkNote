@@ -42,7 +42,8 @@ enum {
     IDC_MOVE_INTO, IDC_MOVEDEST, IDC_DUAL_TOGGLE, IDC_DUAL_OPEN, IDC_KEYS,
     IDC_ASSOC_SETTINGS, IDC_EDITOR2,
     IDC_IMG_MENU, IDC_MORE, IDC_SIDE_NARROW, IDC_SIDE_WIDE, IDC_SIDE_RESET,
-    IDC_ZOOM_IN, IDC_ZOOM_OUT, IDC_PANE1, IDC_PANE2, IDC_SPLIT_HALF, IDC_SPLIT_EDIT
+    IDC_ZOOM_IN, IDC_ZOOM_OUT, IDC_PANE1, IDC_PANE2, IDC_SPLIT_HALF, IDC_SPLIT_EDIT,
+    IDC_TITLE_COMMIT
 };
 
 #define IDT_SAVE     1
@@ -135,6 +136,12 @@ static HMENU g_menu;
 static HANDLE g_instance;
 static void *g_wv;
 static int g_uiPort;
+
+/* the page title is an editable control: the text is the .md file name */
+static LRESULT CALLBACK title_proc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+static void title_commit(void);
+static void unique_name(const wchar_t *, const wchar_t *, const wchar_t *, wchar_t *, int);
+static void refresh_primary_root(void);
 
 static TNode g_nodes[4096];
 static int g_nodeN;
@@ -1020,20 +1027,38 @@ static void update_pane_labels(void)
     set_label(g_pane2, b);
 }
 
+static const wchar_t *active_note_path(void)
+{
+    if (g_dual && g_activePane == 1 && g_curNote2[0]) return g_curNote2;
+    return g_curNote;
+}
+
+static void leaf_stem(const wchar_t *path, wchar_t *out, int cap)
+{
+    size_t n;
+    if (!path) path = L"";
+    _snwprintf(out, (size_t)cap, L"%s", rel_leaf(path));
+    n = wcslen(out);
+    if (n > 3 && !_wcsicmp(out + n - 3, L".md")) out[n - 3] = 0;
+    out[cap - 1] = 0;
+}
+
 static void update_header(void)
 {
     wchar_t leaf[300], path[MAX_REL + 16];
+    const wchar_t *cur = active_note_path();
 
-    if (!g_curNote[0]) {
+    if (!cur[0]) {
         set_label(g_title, L"选择或新建一篇笔记");
+        EnableWindow(g_title, FALSE);
         set_label(g_path, g_rootN ? L"" : L"文件 > 打开目录，或把 .md 文件直接拖进来");
         return;
     }
-    _snwprintf(leaf, 300, L"%s", rel_leaf(g_curNote));
-    if (wcslen(leaf) > 3) leaf[wcslen(leaf) - 3] = 0;
+    EnableWindow(g_title, TRUE);
+    leaf_stem(cur, leaf, 300);
     set_label(g_title, leaf);
 
-    display_label(g_curNote, path, MAX_REL + 16);
+    display_label(cur, path, MAX_REL + 16);
     /* in dual mode the two pane headers name both documents, so the header
        stays one line instead of repeating them */
     set_label(g_path, path);
@@ -1142,6 +1167,131 @@ static int save_note2(void)
     update_status();
     return 1;
 }
+
+/* ---------------------------------------------------- page title = file name */
+
+/* Windows reserves these device names even with an extension (CON.md). */
+static int title_reserved(const wchar_t *name)
+{
+    static const wchar_t *bad[] = {
+        L"CON", L"PRN", L"AUX", L"NUL",
+        L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6", L"COM7", L"COM8", L"COM9",
+        L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9"
+    };
+    wchar_t base[300];
+    int i, n = 0;
+    while (name[n] && name[n] != L'.' && n < 299) { base[n] = name[n]; n++; }
+    base[n] = 0;
+    for (i = 0; i < (int)(sizeof(bad) / sizeof(bad[0])); i++)
+        if (!_wcsicmp(base, bad[i])) return 1;
+    return 0;
+}
+
+/* OneNote puts the caret in the page title after Ctrl+N and only names the
+   page when you type. Here the page title *is* the .md file name, so Enter
+   (or leaving the field) renames the file without touching its contents. */
+static void title_commit(void)
+{
+    wchar_t typed[300], clean[300], oldPath[MAX_PATH_LEN], parent[MAX_PATH_LEN];
+    wchar_t finalName[300], newPath[MAX_PATH_LEN], curStem[300], msg[500];
+    const wchar_t *cur = active_note_path();
+    int i, o = 0, start = 0, active2;
+    size_t n;
+
+    if (!cur[0] || !g_title || !IsWindow(g_title)) return;
+    GetWindowTextW(g_title, typed, 300);
+    while (typed[start] == L' ' || typed[start] == L'\t') start++;
+    n = wcslen(typed);
+    while (n > (size_t)start && (typed[n - 1] == L' ' || typed[n - 1] == L'\t')) typed[--n] = 0;
+    if (n > 3 && !_wcsicmp(typed + n - 3, L".md")) typed[n - 3] = 0;
+
+    for (i = start; typed[i] && o < 240; i++) {
+        wchar_t c = typed[i];
+        if (c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' ||
+            c == L'"' || c == L'<' || c == L'>' || c == L'|') c = L'-';
+        if (c < 32) continue;
+        clean[o++] = c;
+    }
+    clean[o] = 0;
+    while (o > 0 && (clean[o - 1] == L' ' || clean[o - 1] == L'.')) clean[--o] = 0;
+    if (!o) wcscpy(clean, L"未命名笔记");
+    if (title_reserved(clean) && wcslen(clean) < 240) wcscat(clean, L"-");
+
+    leaf_stem(cur, curStem, 300);
+    if (!_wcsicmp(clean, curStem)) {
+        set_label(g_title, curStem);
+        return;
+    }
+
+    active2 = (g_dual && g_activePane == 1 && path_eq(cur, g_curNote2));
+    if (active2) {
+        if (g_dirty2 && !save_note2()) { update_header(); return; }
+    } else if (g_dirty && !save_note_direct()) {
+        update_header();
+        return;
+    }
+
+    _snwprintf(oldPath, MAX_PATH_LEN, L"%s", cur);
+    rel_parent(oldPath, parent, MAX_PATH_LEN);
+    if (!parent[0]) { update_header(); return; }
+    unique_name(parent, clean, L".md", finalName, 300);
+    wjoin(newPath, MAX_PATH_LEN, parent, finalName);
+    if (path_exists(newPath)) {
+        update_header();
+        set_label(g_status, L"同名文件已存在，标题未改");
+        return;
+    }
+
+    if (!MoveFileExW(oldPath, newPath, 0)) {
+        update_header();
+        set_label(g_status, L"改标题失败：文件被占用或没有写权限");
+        return;
+    }
+
+    if (active2) _snwprintf(g_curNote2, MAX_PATH_LEN, L"%s", newPath);
+    if (path_eq(g_curNote, oldPath)) _snwprintf(g_curNote, MAX_REL, L"%s", newPath);
+    if (path_eq(g_curNote2, oldPath)) _snwprintf(g_curNote2, MAX_PATH_LEN, L"%s", newPath);
+    recent_remove(oldPath);
+    recent_add(newPath);
+
+    i = root_index_of(oldPath);
+    if (i >= 0 && g_roots[i].isFile) {
+        _snwprintf(g_roots[i].path, MAX_PATH_LEN, L"%s", newPath);
+        refresh_primary_root();
+        update_caption();
+    }
+
+    rebuild_tree();
+    /* rebuild_tree keeps the tree caret on the primary document. Do NOT call
+       tree_select_rel(newPath) here: when the *secondary* pane was renamed,
+       selecting it would load it into the primary editor and swap the panes. */
+    update_header();
+    update_status();
+    save_settings();
+    _snwprintf(msg, 500, L"已改名为 %s · 标题就是文件名", finalName);
+    set_label(g_status, msg);
+    ui_bridge_log("title rename: %ls -> %ls", oldPath, newPath);
+}
+
+static LRESULT CALLBACK title_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                   UINT_PTR id, DWORD_PTR ref)
+{
+    (void)id; (void)ref;
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        title_commit();
+        if (g_editor && IsWindow(g_editor)) SetFocus(g_editor);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        update_header();
+        if (g_editor && IsWindow(g_editor)) SetFocus(g_editor);
+        return 0;
+    }
+    if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n')) return 0;
+    if (msg == WM_KILLFOCUS) title_commit();
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 
 static void toggle_dual(int on)
 {
@@ -1320,7 +1470,7 @@ static void show_keys(void)
         L"  Ctrl+O            打开目录加入工作区\n"
         L"  Ctrl+Shift+O      打开任意 .md 文件\n"
         L"  Ctrl+Shift+Delete 从列表移除（不动磁盘文件）\n"
-        L"  F2 / Delete       重命名 / 删除（进 .trash，可撤销）\n\n"
+        L"  F2 / Delete       改标题（即文件名）/ 删除（进 .trash，可撤销）\n\n"
         L"查看\n"
         L"  F9                编辑 → 分栏 → 纯文本 → 渲染\n"
         L"  Ctrl+E            源码 ↔ 渲染\n"
@@ -1355,7 +1505,7 @@ static void show_about(void)
         L"Ctrl+O 打开目录 · Ctrl+Shift+O 打开 .md 文件\n"
         L"Ctrl+Shift+Delete 从列表移除 · F5 刷新 · Ctrl+B 显示/隐藏目录\n"
         L"F9 编辑/分栏/预览/渲染 · F11 专注 · Ctrl+F 搜索 · Ctrl+E 原文↔渲染\n"
-        L"F2 改名 · Del 删除（进 .trash，可撤销）\n"
+        L"F2 改标题（即文件名） · Del 删除（进 .trash，可撤销）\n"
         L"Ctrl+Shift+B 折叠/展开全部位置 · Ctrl+Alt+↑/↓ 调整位置顺序\n"
         L"Ctrl+\\ 双栏并排两篇 · 拖动条目到文件夹即可搬家 · F1 全部快捷键\n\n"
         L"工作区可以同时放多个目录和散落在任意路径的 .md 文件；\n"
@@ -1393,6 +1543,9 @@ static void action_new_note(void)
     wchar_t dirRel[MAX_REL], name[300], rel[MAX_REL], full[MAX_PATH_LEN];
 
     if (!g_rootN) { set_label(g_status, L"还没有打开任何位置：文件 > 打开目录"); return; }
+    /* Ctrl+N while the title is being edited must keep the typed name on the
+       old page before creating the next one */
+    if (g_title && GetFocus() == g_title) title_commit();
     _snwprintf(dirRel, MAX_REL, L"%s", g_curFolder[0] ? g_curFolder : g_root);
     rel_to_full(dirRel, full, MAX_PATH_LEN);
     if (!path_isdir(full)) {          /* selected a file -> create next to it */
@@ -1425,7 +1578,12 @@ static void action_new_note(void)
     rebuild_tree();
     tree_select_rel(rel);
     load_note(rel, 1);
-    SetFocus(g_editor);
+    /* OneNote creates a page and puts the cursor in its title. Here the title
+       is the file name, so typing immediately replaces 未命名笔记; Enter drops
+       into the body and keeps the default name if you skip naming. */
+    SetFocus(g_title);
+    SendMessageW(g_title, EM_SETSEL, 0, -1);
+    set_label(g_status, L"输入标题，Enter 开始写正文 · 标题就是文件名");
     ui_bridge_log("new note: %ls", rel);
     g_dirty = 1;
     SetTimer(g_main, IDT_SAVE, 700, NULL);
@@ -1536,6 +1694,16 @@ static void action_delete(void)
 static void action_rename(void)
 {
     HTREEITEM sel = (HTREEITEM)SendMessageW(g_tree, TVM_GETNEXTITEM, TVGN_CARET, 0);
+    TNode *n = node_of(sel);
+    const wchar_t *cur = active_note_path();
+
+    /* F2 on the open note edits the page title (and therefore the file name),
+       exactly like OneNote. Folders and other tree rows keep inline rename. */
+    if (cur[0] && (!n || (!n->isDir && path_eq(n->rel, cur)))) {
+        SetFocus(g_title);
+        SendMessageW(g_title, EM_SETSEL, 0, -1);
+        return;
+    }
     begin_label_edit(sel);
 }
 
@@ -2964,6 +3132,7 @@ static void build_tooltips(void)
     add_tip(tip, g_btnMore, L"插入、重命名、删除、导出、快捷键");
     add_tip(tip, g_btnMode, L"切换视图（F9）");
     add_tip(tip, g_btnRender, L"渲染视图 / 回到原文（Ctrl+E）");
+    add_tip(tip, g_title, L"标题就是文件名：输入后按 Enter 改名，Esc 取消");
 }
 
 static HWND mkbtn(const wchar_t *text, int id)
@@ -2976,7 +3145,14 @@ static void create_ui(void)
     g_brushBg = CreateSolidBrush(RGB(255, 255, 255));
     g_brushPane = CreateSolidBrush(RGB(246, 247, 249));
 
-    g_title = mk(L"Static", L"MarkNote", SS_LEFT | SS_ENDELLIPSIS | SS_CENTERIMAGE, 0, IDC_TITLE, g_fontTitle);
+    /* The page title is an edit field, not a label: OneNote's Ctrl+N lands in
+       the title, and here the title is the .md file name. It stays in the
+       46px header so it costs the document no extra vertical space. */
+    g_title = mk(L"Edit", L"", WS_TABSTOP | ES_AUTOHSCROLL, 0, IDC_TITLE, g_fontTitle);
+    SendMessageW(g_title, EM_SETCUEBANNER, TRUE, (LPARAM)L"无标题笔记");
+    SendMessageW(g_title, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                 MAKELPARAM(S(2), S(6)));
+    SetWindowSubclass(g_title, title_proc, 3, 0);
     g_path = mk(L"Static", L"", SS_LEFT | SS_ENDELLIPSIS | SS_PATHELLIPSIS | SS_CENTERIMAGE, 0, IDC_PATH, g_fontSmall);
 
     g_btOpen = mkbtn(L"打开目录", IDC_OPEN);
@@ -3006,7 +3182,7 @@ static void create_ui(void)
     SendMessageW(g_chkAuto, BM_SETCHECK, BST_CHECKED, 0);
 
     g_status = mk(L"Static", L"就绪", SS_RIGHT | SS_ENDELLIPSIS, 0, IDC_STATUS, g_fontSmall);
-    g_tip = mk(L"Static", L"F1 快捷键 · 右键插入结构 · 拖动笔记归类 · Ctrl+B 收起目录",
+    g_tip = mk(L"Static", L"F1 快捷键 · 标题即文件名 · 右键插入结构 · Ctrl+B 收起目录",
                SS_LEFT | SS_ENDELLIPSIS, 0, IDC_TIP, g_fontSmall);
 
     g_search = mk(L"Edit", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, IDC_SEARCH, g_fontUI);
@@ -3071,6 +3247,7 @@ static void create_ui(void)
             HWND hb = CreateWindowExW(0, L"Button", L"", WS_CHILD, 0, 0, 1, 1, g_main,
                                       (HMENU)(INT_PTR)cmds[ci].id, GetModuleHandleW(NULL), NULL);
             ui_bridge_register(hb, cmds[ci].name);
+            (void)hb;
         }
     }
 
@@ -3150,7 +3327,8 @@ static void create_ui(void)
             { IDC_DUAL_TOGGLE, "cmd.dual" },
             { IDC_DUAL_OPEN, "cmd.dual_open" },
             { IDC_KEYS, "cmd.keys" },
-            { IDC_ASSOC_SETTINGS, "cmd.assoc_settings" }
+            { IDC_ASSOC_SETTINGS, "cmd.assoc_settings" },
+            { IDC_TITLE_COMMIT, "cmd.title_commit" }
         };
         size_t ci;
         for (ci = 0; ci < sizeof(cmds) / sizeof(cmds[0]); ci++) {
@@ -3165,6 +3343,7 @@ static void create_ui(void)
             HWND h = CreateWindowExW(0, L"Edit", L"", WS_CHILD, 0, 0, 1, 1, g_main,
                                      (HMENU)(INT_PTR)IDC_MOVEDEST, GetModuleHandleW(NULL), NULL);
             ui_bridge_register(h, "edit.movedest");
+            (void)h;
         }
     }
 
@@ -3612,7 +3791,12 @@ static void rename_apply(HTREEITEM item, const wchar_t *newLabel)
     }
     if (MoveFileW(oldFull, newFull)) {
         if (!n->isDir && path_eq(g_curNote, n->rel)) _snwprintf(g_curNote, MAX_REL, L"%s", newRel);
+        if (!n->isDir && path_eq(g_curNote2, n->rel)) _snwprintf(g_curNote2, MAX_PATH_LEN, L"%s", newRel);
         if (path_eq(g_curFolder, n->rel)) _snwprintf(g_curFolder, MAX_REL, L"%s", newRel);
+        if (!n->isDir) {
+            recent_remove(n->rel);
+            recent_add(newRel);
+        }
         if (n->isRoot) {
             int ri = root_index_of(n->rel);
             if (ri >= 0) _snwprintf(g_roots[ri].path, MAX_PATH_LEN, L"%s", newRel);
@@ -4043,8 +4227,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetTimer(hwnd, IDT_SEARCH, 350, NULL);
             return 0;
         }
-        if (id == IDC_EDITOR && code == EN_SETFOCUS) { g_activePane = 0; return 0; }
-        if (id == IDC_EDITOR2 && code == EN_SETFOCUS) { g_activePane = 1; return 0; }
+        if (id == IDC_EDITOR && code == EN_SETFOCUS) {
+            g_activePane = 0;
+            if (g_dual) update_header();
+            return 0;
+        }
+        if (id == IDC_EDITOR2 && code == EN_SETFOCUS) {
+            g_activePane = 1;
+            if (g_dual) update_header();
+            return 0;
+        }
         if (id == IDC_EDITOR && code == EN_CHANGE) {
             if (g_suppressChange) return 0;
             if (g_curNote[0]) {
@@ -4074,6 +4266,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else save_note_direct();
             break;
         case IDC_RENAME: action_rename(); break;
+        case IDC_TITLE_COMMIT: title_commit(); break;
         case IDC_DELETE: action_delete(); break;
         case IDC_MODE: cycle_view(); break;
         case IDC_IMG_MENU: show_image_menu(); break;
@@ -4320,6 +4513,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_CLOSE:
+        /* a title typed but not yet Entered must become the file name before
+           the window disappears */
+        if (g_title && IsWindow(g_title)) title_commit();
         if (g_dirty && g_curNote[0]) save_note_direct();
         if (g_dirty2 && g_curNote2[0]) save_note2();
         save_settings();
