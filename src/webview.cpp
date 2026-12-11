@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
+#include <cstdlib>
+#include <cwchar>
 
 typedef HRESULT (STDAPICALLTYPE *PFN_CreateEnv)(
     PCWSTR browserExecutableFolder, PCWSTR userDataFolder,
@@ -123,6 +125,17 @@ static std::wstring JsonField(const std::wstring &json, const wchar_t *key)
     }
     return out;
 }
+
+/* number field, e.g. {"type":"scroll","ratio":0.42} */
+static double JsonNumber(const std::wstring &json, const wchar_t *key)
+{
+    std::wstring pat = std::wstring(L"\"") + key + L"\":";
+    size_t p = json.find(pat);
+    if (p == std::wstring::npos) return -1.0;
+    p += pat.size();
+    while (p < json.size() && (json[p] == L' ' || json[p] == L'\t')) p++;
+    return wcstod(json.c_str() + p, NULL);
+}
 /* JSON string escaping for the message we post into the page. */
 static std::string JsonEscape(const std::string &in)
 {
@@ -157,6 +170,7 @@ struct Wv {
     int width = 0, height = 0;
     std::string pending;
     std::wstring pendingBase;
+    double pendingScroll = 0.0;
     bool hasPending = false;
     std::wstring webDir;
 };
@@ -256,6 +270,11 @@ public:
             } else if (wcsstr(json, L"\"contextmenu\"")) {
                 wvlog("page: contextmenu");
                 PostMessageW(mainWnd, WV_WM_CONTEXT_MENU, 0, 0);
+            } else if (wcsstr(json, L"\"scroll\"")) {
+                double ratio = JsonNumber(json, L"ratio");
+                if (ratio >= 0.0)
+                    PostMessageW(mainWnd, WV_WM_SCROLL, 0,
+                                 (LPARAM)(ratio * 10000.0 + 0.5));
             } else if (wcsstr(json, L"\"jump\"")) {
                 std::wstring text = JsonField(json, L"text");
                 if (!text.empty()) {
@@ -320,9 +339,11 @@ HRESULT CtrlHandler::Invoke(HRESULT result, ICoreWebView2Controller *controller)
 
 static void ApplyPending(Wv *wv)
 {
+    char scroll[32];
     if (!wv || !wv->ready || !wv->webview || !wv->hasPending) return;
+    snprintf(scroll, sizeof(scroll), "%.6f", wv->pendingScroll);
     std::string msg = "{\"type\":\"render\",\"md\":\"" + JsonEscape(wv->pending) + "\",\"base\":\"" +
-                      JsonEscape(Utf8(wv->pendingBase)) + "\"}";
+                      JsonEscape(Utf8(wv->pendingBase)) + "\",\"scroll\":" + scroll + "}";
     std::wstring wmsg = Wide(msg);
     wv->webview->PostWebMessageAsJson(wmsg.c_str());
     wv->hasPending = false;
@@ -352,12 +373,32 @@ void *wv_create(HWND parent, const wchar_t *webDir, const wchar_t *userDataDir)
 
 void wv_render(void *handle, const char *markdownUtf8, const wchar_t *baseUrl)
 {
+    wv_render_at(handle, markdownUtf8, baseUrl, 0.0);
+}
+
+void wv_render_at(void *handle, const char *markdownUtf8, const wchar_t *baseUrl,
+                  double scrollRatio)
+{
     Wv *wv = (Wv *)handle;
     if (!wv) return;
     wv->pending = markdownUtf8 ? markdownUtf8 : "";
     wv->pendingBase = baseUrl ? baseUrl : L"";
+    if (scrollRatio < 0.0) scrollRatio = 0.0;
+    if (scrollRatio > 1.0) scrollRatio = 1.0;
+    wv->pendingScroll = scrollRatio;
     wv->hasPending = true;
     ApplyPending(wv);
+}
+
+void wv_scroll_to(void *handle, double ratio)
+{
+    Wv *wv = (Wv *)handle;
+    wchar_t js[160];
+    if (!wv || !wv->ready || !wv->webview) return;
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    _snwprintf(js, 160, L"window.__mnScrollTo && window.__mnScrollTo(%.6f)", ratio);
+    wv->webview->ExecuteScript(js, NULL);
 }
 
 void wv_resize(void *handle, int width, int height)

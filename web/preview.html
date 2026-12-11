@@ -51,6 +51,37 @@
   var doc = document.getElementById('doc');
   var empty = document.getElementById('empty');
   var started = false;
+  var scrollTimer = 0;
+  var programmaticScroll = false;
+
+  function scrollMax(){
+    return Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  }
+  function scrollRatio(){
+    var max = scrollMax();
+    return max > 0 ? Math.max(0, Math.min(1, window.scrollY / max)) : 0;
+  }
+  function scrollToRatio(r){
+    if (typeof r !== 'number' || isNaN(r)) return;
+    if (r < 0) r = 0;
+    if (r > 1) r = 1;
+    programmaticScroll = true;
+    window.scrollTo(0, r * scrollMax());
+    setTimeout(function(){ programmaticScroll = false; }, 180);
+  }
+  window.__mnScrollTo = scrollToRatio;
+
+  function reportScroll(){
+    if (programmaticScroll) return;
+    if (!window.chrome || !window.chrome.webview) return;
+    window.chrome.webview.postMessage({type:'scroll', ratio:scrollRatio()});
+  }
+
+  window.addEventListener('scroll', function(){
+    if (programmaticScroll) return;
+    if (scrollTimer) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(reportScroll, 50);
+  }, {passive:true});
 
   marked.setOptions({gfm:true, breaks:false, headerIds:true, mangle:false});
 
@@ -79,10 +110,11 @@
     try { mermaid.run({nodes: nodes}); } catch(e) { console.error(e); }
   }
 
-  function render(md, base){
+  function render(md, base, scroll){
     if (!md || !md.trim()){
       doc.innerHTML = '';
       empty.style.display = 'block';
+      scrollToRatio(0);
       return;
     }
     empty.style.display = 'none';
@@ -104,11 +136,15 @@
       started = true;
     }
     runMermaid();
+    if (typeof scroll === 'number'){
+      setTimeout(function(){ scrollToRatio(scroll); }, 80);
+      setTimeout(function(){ scrollToRatio(scroll); }, 320);
+    }
   }
 
   function onMessage(data){
     if (!data || data.type !== 'render') return;
-    render(data.md || '', data.base || '');
+    render(data.md || '', data.base || '', data.scroll);
   }
 
   if (window.chrome && window.chrome.webview){

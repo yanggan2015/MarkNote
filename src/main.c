@@ -18,6 +18,10 @@
 #include "webview.h"
 #include <stdarg.h>
 
+#ifndef EN_VSCROLL
+#define EN_VSCROLL 0x0602
+#endif
+
 #define APP_NAME     L"MarkNote 墨记"
 #define CLS_NAME     L"MarkNoteWnd"
 #define MAX_REL      512
@@ -32,6 +36,7 @@ enum {
     IDC_CHK_AUTO, IDC_FMT_H1, IDC_FMT_H2, IDC_FMT_B, IDC_FMT_I,
     IDC_FMT_LIST, IDC_FMT_CODE, IDC_FMT_QUOTE, IDC_FMT_LINK, IDC_FOCUS_SEARCH,
     IDC_UNDELETE, IDC_ABOUT, IDC_REVEAL, IDC_VIEW_EDIT, IDC_VIEW_SPLIT, IDC_VIEW_PREVIEW,
+    IDC_VIEW_RENDER,
     IDC_MENU_KEYS, IDC_QUIT, IDC_REFRESH, IDC_RENDER_TOGGLE, IDC_RENDERED, IDC_BTN_RENDER,
     IDC_INSERT_IMAGE, IDC_PASTE_IMAGE,
     IDC_INS_H1, IDC_INS_H2, IDC_INS_H3, IDC_INS_CODE, IDC_INS_MERMAID, IDC_INS_TABLE,
@@ -70,6 +75,8 @@ static HWND g_main, g_tree, g_editor, g_preview, g_search, g_btnSearch;
 static HWND g_title, g_path, g_status, g_tip, g_btnMode, g_chkAuto, g_btnMore, g_btnImgMenu;
 static HWND g_btnNewNote, g_btnNewFolder, g_btnSave, g_btnRename, g_btnDelete;
 static HWND g_btOpen, g_btSide, g_btnRender, g_rendered, g_btnImage, g_btnPaste;
+static HWND g_viewBtn[4];
+static ULONGLONG g_scrollGuardUntil;
 static HWND g_fmt[8];
 static HFONT g_fontTitle, g_fontUI, g_fontSmall, g_fontMono, g_fontBtn;
 static HBRUSH g_brushBg, g_brushPane;
@@ -993,15 +1000,87 @@ static void note_base_url(wchar_t *out, int cap)
     _snwprintf(out, (size_t)cap, L"file:///%s/", full);
 }
 
+/* Vertical scroll sync for split view. The editor and WebView2 have completely
+   different scroll models, so both sides are mapped to a 0..1 document ratio.
+   A short guard prevents the two "scroll" notifications from echoing. */
+static int editor_visible_lines(void)
+{
+    RECT rc;
+    HDC dc;
+    HFONT font;
+    HGDIOBJ old;
+    TEXTMETRICW tm;
+    int lineH, visible;
+
+    if (!IsWindow(g_editor)) return 1;
+    GetClientRect(g_editor, &rc);
+    dc = GetDC(g_editor);
+    if (!dc) return 1;
+    font = (HFONT)SendMessageW(g_editor, WM_GETFONT, 0, 0);
+    old = font ? SelectObject(dc, font) : NULL;
+    ZeroMemory(&tm, sizeof(tm));
+    GetTextMetricsW(dc, &tm);
+    if (old) SelectObject(dc, old);
+    ReleaseDC(g_editor, dc);
+    lineH = tm.tmHeight + tm.tmExternalLeading;
+    if (lineH < 1) lineH = 1;
+    visible = (rc.bottom - rc.top - S(4)) / lineH;
+    if (visible < 1) visible = 1;
+    return visible;
+}
+
+static double editor_scroll_ratio(void)
+{
+    int lines, first, visible, maxFirst;
+    if (!IsWindow(g_editor)) return 0.0;
+    lines = (int)SendMessageW(g_editor, EM_GETLINECOUNT, 0, 0);
+    first = (int)SendMessageW(g_editor, EM_GETFIRSTVISIBLELINE, 0, 0);
+    visible = editor_visible_lines();
+    maxFirst = lines - visible;
+    if (maxFirst <= 0) return 0.0;
+    if (first < 0) first = 0;
+    if (first > maxFirst) first = maxFirst;
+    return (double)first / (double)maxFirst;
+}
+
+static void sync_preview_to_editor(double ratio)
+{
+    int lines, visible, maxFirst, first, target, delta;
+    if (g_viewMode != 1 || !IsWindow(g_editor)) return;
+    if (GetTickCount64() < g_scrollGuardUntil) return;
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    lines = (int)SendMessageW(g_editor, EM_GETLINECOUNT, 0, 0);
+    visible = editor_visible_lines();
+    maxFirst = lines - visible;
+    if (maxFirst <= 0) return;
+    first = (int)SendMessageW(g_editor, EM_GETFIRSTVISIBLELINE, 0, 0);
+    target = (int)(ratio * maxFirst + 0.5);
+    delta = target - first;
+    if (!delta) return;
+    g_scrollGuardUntil = GetTickCount64() + 160;
+    SendMessageW(g_editor, EM_LINESCROLL, 0, (LPARAM)delta);
+}
+
+static void sync_editor_to_preview(void)
+{
+    if (g_viewMode != 1 || !g_wv) return;
+    if (GetTickCount64() < g_scrollGuardUntil) return;
+    g_scrollGuardUntil = GetTickCount64() + 160;
+    wv_scroll_to(g_wv, editor_scroll_ratio());
+}
+
 static void render_rendered(void)
 {
     char *u8;
     wchar_t base[MAX_PATH_LEN + 16];
+    double ratio;
     if (!g_wv) return;
     u8 = editor_text_utf8();
     if (!u8) return;
     note_base_url(base, MAX_PATH_LEN + 16);
-    wv_render(g_wv, u8, base);
+    ratio = (g_viewMode == 1) ? editor_scroll_ratio() : 0.0;
+    wv_render_at(g_wv, u8, base, ratio);
     free(u8);
 }
 
@@ -1436,11 +1515,12 @@ static void undo_delete(void)
 
 static void set_view(int mode)
 {
-    static const wchar_t *names[4] = { L"编辑", L"分栏", L"纯文本", L"渲染" };
+    int i;
     if (mode < 0 || mode > 3) return;
     g_viewMode = mode;
-    set_label(g_btnMode, names[mode]);
-    set_label(g_btnRender, mode == 3 ? L"源码" : L"渲染");
+    g_scrollGuardUntil = 0;
+    for (i = 0; i < 4; i++)
+        if (IsWindow(g_viewBtn[i])) InvalidateRect(g_viewBtn[i], NULL, TRUE);
     SendMessageW(g_main, WM_SIZE, 0, 0);
     if (mode == 1 || mode == 3) render_rendered();
     else render_preview();
@@ -1496,7 +1576,7 @@ static void show_about(void)
 {
     wchar_t msg[1800];
     _snwprintf(msg, 1800,
-        L"MarkNote 墨记  1.7.0\n\n"
+        L"MarkNote 墨记  1.9.1\n\n"
         L"OneNote 式的 Markdown 笔记本：目录即结构，笔记就是磁盘上的 .md 文件。\n\n"
         L"已打开 %d 个位置（目录或单个 .md）：\n"
         L"  %s\n"
@@ -1504,7 +1584,7 @@ static void show_about(void)
         L"Ctrl+N 新建 · Ctrl+Shift+N 新建文件夹 · Ctrl+S 保存\n"
         L"Ctrl+O 打开目录 · Ctrl+Shift+O 打开 .md 文件\n"
         L"Ctrl+Shift+Delete 从列表移除 · F5 刷新 · Ctrl+B 显示/隐藏目录\n"
-        L"F9 编辑/分栏/预览/渲染 · F11 专注 · Ctrl+F 搜索 · Ctrl+E 原文↔渲染\n"
+        L"F9 编辑/分栏/纯文本/渲染 · F11 专注 · Ctrl+F 搜索 · Ctrl+E 原文↔渲染\n"
         L"F2 改标题（即文件名） · Del 删除（进 .trash，可撤销）\n"
         L"Ctrl+Shift+B 折叠/展开全部位置 · Ctrl+Alt+↑/↓ 调整位置顺序\n"
         L"Ctrl+\\ 双栏并排两篇 · 拖动条目到文件夹即可搬家 · F1 全部快捷键\n\n"
@@ -3130,14 +3210,68 @@ static void build_tooltips(void)
     add_tip(tip, g_fmt[5], L"行内代码");
     add_tip(tip, g_btnImgMenu, L"插入图片：本地文件或剪贴板");
     add_tip(tip, g_btnMore, L"插入、重命名、删除、导出、快捷键");
-    add_tip(tip, g_btnMode, L"切换视图（F9）");
-    add_tip(tip, g_btnRender, L"渲染视图 / 回到原文（Ctrl+E）");
+    add_tip(tip, g_viewBtn[0], L"编辑 Markdown 源码（F9 可循环）");
+    add_tip(tip, g_viewBtn[1], L"左边源码，右边实时渲染（F9）");
+    add_tip(tip, g_viewBtn[2], L"纯文本快速预览：表格/图片/图表以源码显示");
+    add_tip(tip, g_viewBtn[3], L"完整渲染：图片、表格、Mermaid（Ctrl+E）");
     add_tip(tip, g_title, L"标题就是文件名：输入后按 Enter 改名，Esc 取消");
 }
 
 static HWND mkbtn(const wchar_t *text, int id)
 {
     return mk(L"Button", text, WS_TABSTOP | BS_PUSHBUTTON, 0, id, g_fontBtn);
+}
+
+/* Four explicit view buttons, drawn by us so the active one is obvious.
+   Native push-buttons all look alike; "current mode" needs a pressed state. */
+static HWND mkviewbtn(const wchar_t *text, int id)
+{
+    return mk(L"Button", text, WS_TABSTOP | BS_OWNERDRAW, 0, id, g_fontBtn);
+}
+
+static void draw_view_button(const DRAWITEMSTRUCT *dis)
+{
+    int idx = (int)dis->CtlID - IDC_VIEW_EDIT;
+    int active;
+    COLORREF bg, fg, border;
+    HBRUSH br;
+    HPEN pen;
+    HGDIOBJ oldBr, oldPen, oldFont;
+    wchar_t text[32];
+    RECT r;
+
+    if (idx < 0 || idx > 3 || !dis || !dis->hwndItem) return;
+    active = (idx == g_viewMode);
+    if (active) {
+        bg = RGB(9, 105, 218);
+        fg = RGB(255, 255, 255);
+        border = bg;
+    } else {
+        bg = (dis->itemState & ODS_SELECTED) ? RGB(232, 237, 243) : RGB(246, 248, 250);
+        fg = RGB(31, 35, 40);
+        border = RGB(209, 217, 224);
+    }
+    br = CreateSolidBrush(bg);
+    pen = CreatePen(PS_SOLID, 1, border);
+    oldBr = SelectObject(dis->hDC, br);
+    oldPen = SelectObject(dis->hDC, pen);
+    r = dis->rcItem;
+    RoundRect(dis->hDC, r.left, r.top, r.right, r.bottom, 6, 6);
+
+    GetWindowTextW(dis->hwndItem, text, 31);
+    text[31] = 0;
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, fg);
+    oldFont = SelectObject(dis->hDC, g_fontBtn);
+    DrawTextW(dis->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dis->hDC, oldFont);
+    if (dis->itemState & ODS_FOCUS)
+        DrawFocusRect(dis->hDC, &r);
+
+    SelectObject(dis->hDC, oldPen);
+    SelectObject(dis->hDC, oldBr);
+    DeleteObject(pen);
+    DeleteObject(br);
 }
 
 static void create_ui(void)
@@ -3172,11 +3306,20 @@ static void create_ui(void)
     g_fmt[6] = mkbtn(L">", IDC_FMT_QUOTE);
     g_fmt[7] = mkbtn(L"链接", IDC_FMT_LINK);
 
-    g_btnMode = mkbtn(L"分栏", IDC_MODE);
-    g_btnRender = mkbtn(L"渲染", IDC_BTN_RENDER);
+    g_viewBtn[0] = mkviewbtn(L"编辑", IDC_VIEW_EDIT);
+    g_viewBtn[1] = mkviewbtn(L"分栏", IDC_VIEW_SPLIT);
+    g_viewBtn[2] = mkviewbtn(L"纯文本", IDC_VIEW_PREVIEW);
+    g_viewBtn[3] = mkviewbtn(L"渲染", IDC_VIEW_RENDER);
+    /* Hidden compatibility drivers for older bridge scripts. The visible UI
+       has four explicit buttons now, but btn.mode / btn.render keep working. */
+    g_btnMode = mkbtn(L"", IDC_MODE);
+    g_btnRender = mkbtn(L"", IDC_BTN_RENDER);
+    ShowWindow(g_btnMode, SW_HIDE);
+    ShowWindow(g_btnRender, SW_HIDE);
+    MoveWindow(g_btnMode, 0, 0, 1, 1, FALSE);
+    MoveWindow(g_btnRender, 0, 0, 1, 1, FALSE);
     g_btnImage = mkbtn(L"图片", IDC_INSERT_IMAGE);
     g_btnPaste = mkbtn(L"贴图", IDC_PASTE_IMAGE);
-    set_label(g_btnMode, g_viewMode == 0 ? L"编辑" : g_viewMode == 1 ? L"分栏" : g_viewMode == 2 ? L"纯文本" : L"渲染");
     update_side_button();
     g_chkAuto = mk(L"Button", L"自动保存", WS_TABSTOP | BS_AUTOCHECKBOX, 0, IDC_CHK_AUTO, g_fontUI);
     SendMessageW(g_chkAuto, BM_SETCHECK, BST_CHECKED, 0);
@@ -3273,6 +3416,10 @@ static void create_ui(void)
     ui_bridge_register(g_btnRename, "btn.rename");
     ui_bridge_register(g_btnDelete, "btn.delete");
     ui_bridge_register(g_btnMode, "btn.mode");
+    ui_bridge_register(g_viewBtn[0], "btn.view_edit");
+    ui_bridge_register(g_viewBtn[1], "btn.view_split");
+    ui_bridge_register(g_viewBtn[2], "btn.view_preview");
+    ui_bridge_register(g_viewBtn[3], "btn.view_render");
     ui_bridge_register(g_btOpen, "btn.open");
     ui_bridge_register(g_btSide, "btn.sidebar");
     ui_bridge_register(g_chkAuto, "chk.autosave");
@@ -3374,17 +3521,23 @@ static void layout(void)
     searchH = S(26);
 
     {
-        int ctlW = S(84) + S(8) + S(72) + S(6) + S(56);
+        int autoW = S(84), autoGap = S(8), gap = S(4);
+        int vw[4] = { S(54), S(54), S(64), S(54) };
+        int viewW = vw[0] + vw[1] + vw[2] + vw[3] + gap * 3;
+        int ctlW = autoW + autoGap + viewW;
         int titleW = (W - pad * 2 - ctlW - S(16)) / 2;
+        int autoX = W - pad - autoW;
+        int viewX = autoX - autoGap - viewW;
         if (titleW < S(170)) titleW = S(170);
         if (titleW > S(340)) titleW = S(340);
         MoveWindow(g_title, pad, S(7), titleW, S(32), TRUE);
         MoveWindow(g_path, pad + titleW + S(12), S(7),
                    W - pad - (pad + titleW + S(12)) - ctlW - S(10), S(32), TRUE);
-        MoveWindow(g_chkAuto, W - pad - S(84), S(9), S(84), S(28), TRUE);
-        MoveWindow(g_btnMode, W - pad - S(84) - S(8) - S(72), S(9), S(72), S(28), TRUE);
-        MoveWindow(g_btnRender, W - pad - S(84) - S(8) - S(72) - S(6) - S(56), S(9),
-                   S(56), S(28), TRUE);
+        MoveWindow(g_chkAuto, autoX, S(9), autoW, S(28), TRUE);
+        for (i = 0; i < 4; i++) {
+            MoveWindow(g_viewBtn[i], viewX, S(9), vw[i], S(28), TRUE);
+            viewX += vw[i] + gap;
+        }
     }
 
     /* toolbar: 13 controls in five groups. Rename/Delete moved into ⋯ because
@@ -3492,7 +3645,8 @@ static void layout(void)
 
     ShowWindow(g_title, showChrome ? SW_SHOW : SW_HIDE);
     ShowWindow(g_path, showChrome ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_btnMode, showChrome ? SW_SHOW : SW_HIDE);
+    for (i = 0; i < 4; i++)
+        ShowWindow(g_viewBtn[i], showChrome ? SW_SHOW : SW_HIDE);
     ShowWindow(g_chkAuto, showChrome ? SW_SHOW : SW_HIDE);
     ShowWindow(g_btnNewNote, showChrome ? SW_SHOW : SW_HIDE);
     ShowWindow(g_btnNewFolder, showChrome ? SW_SHOW : SW_HIDE);
@@ -3502,10 +3656,17 @@ static void layout(void)
     ShowWindow(g_btnDelete, SW_HIDE);
     ShowWindow(g_btOpen, showChrome ? SW_SHOW : SW_HIDE);
     ShowWindow(g_btSide, showChrome ? SW_SHOW : SW_HIDE);
-    for (i = 0; i < 8; i++) ShowWindow(g_fmt[i], (showChrome && i < 6) ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_btnImage, SW_HIDE);
-    ShowWindow(g_btnPaste, SW_HIDE);
-    ShowWindow(g_btnImgMenu, showChrome ? SW_SHOW : SW_HIDE);
+    {
+        int editable = (g_viewMode == 0 || g_viewMode == 1);
+        for (i = 0; i < 8; i++) {
+            ShowWindow(g_fmt[i], (showChrome && i < 6 && editable) ? SW_SHOW : SW_HIDE);
+            EnableWindow(g_fmt[i], editable);
+        }
+        ShowWindow(g_btnImage, SW_HIDE);
+        ShowWindow(g_btnPaste, SW_HIDE);
+        ShowWindow(g_btnImgMenu, (showChrome && editable) ? SW_SHOW : SW_HIDE);
+        EnableWindow(g_btnImgMenu, editable);
+    }
     ShowWindow(g_btnMore, showChrome ? SW_SHOW : SW_HIDE);
     ShowWindow(g_pane1, (g_dual && g_viewMode == 0 && showChrome) ? SW_SHOW : SW_HIDE);
     ShowWindow(g_pane2, (g_dual && g_viewMode == 0 && showChrome) ? SW_SHOW : SW_HIDE);
@@ -4023,6 +4184,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WV_WM_SCROLL:
+        sync_preview_to_editor((double)lp / 10000.0);
+        return 0;
+
     case WM_CREATE:
         g_main = hwnd;
         DragAcceptFiles(hwnd, TRUE);   /* drop a folder or a .md anywhere on the window */
@@ -4034,7 +4199,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (g_curNote[0]) load_note(g_curNote, 1);
         else update_header();
         update_status();
-        set_label(g_btnMode, g_viewMode == 0 ? L"编辑" : g_viewMode == 1 ? L"分栏" : g_viewMode == 2 ? L"纯文本" : L"渲染");
         SendMessageW(g_chkAuto, BM_SETCHECK, g_autosave ? BST_CHECKED : BST_UNCHECKED, 0);
         return 0;
 
@@ -4171,6 +4335,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ((MINMAXINFO *)lp)->ptMinTrackSize.y = S(600);
         return 0;
 
+    case WM_DRAWITEM:
+        if (wp >= IDC_VIEW_EDIT && wp <= IDC_VIEW_RENDER) {
+            draw_view_button((const DRAWITEMSTRUCT *)lp);
+            return TRUE;
+        }
+        break;
+
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
         HWND who = (HWND)lp;
@@ -4246,6 +4417,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (g_autosave) SetTimer(hwnd, IDT_SAVE, 700, NULL);
             }
             SetTimer(hwnd, IDT_PREVIEW, 150, NULL);
+            return 0;
+        }
+        if (id == IDC_EDITOR && code == EN_VSCROLL) {
+            sync_editor_to_preview();
             return 0;
         }
         if (id == IDC_EDITOR2 && code == EN_CHANGE) {
@@ -4327,6 +4502,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDC_VIEW_EDIT: set_view(0); break;
         case IDC_VIEW_SPLIT: set_view(1); break;
         case IDC_VIEW_PREVIEW: set_view(2); break;
+        case IDC_VIEW_RENDER: set_view(3); break;
         case IDC_RENDERED:
         case IDC_RENDER_TOGGLE:
         case IDC_BTN_RENDER: set_view(g_viewMode == 3 ? 0 : 3); break;
@@ -4631,6 +4807,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
         for (i = 0; i < g_argRootN; i++) {
             int isFile = path_exists(g_argRoots[i]) && !path_isdir(g_argRoots[i]);
             place_add(g_argRoots[i], isFile);
+        }
+        if (!g_openOnStart[0]) {
+            /* Do not carry the previous workspace's "last note" into a new
+               root: it is not in the tree and makes the editor show a file
+               the user did not open. A single-file root opens that file. */
+            if (g_rootN == 1 && g_roots[0].isFile)
+                _snwprintf(g_openOnStart, MAX_PATH_LEN, L"%s", g_roots[0].path);
+            else {
+                g_curNote[0] = 0;
+                g_curNote2[0] = 0;
+                g_dirty = 0;
+            }
         }
     }
     if (!g_rootN) {
