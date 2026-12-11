@@ -8,7 +8,7 @@
 /* styles */
 enum {
     ST_NORMAL = 0, ST_H1, ST_H2, ST_H3, ST_H4, ST_H5,
-    ST_BOLD, ST_ITALIC, ST_BOLDITALIC, ST_CODE, ST_QUOTE,
+    ST_BOLD, ST_ITALIC, ST_BOLDITALIC, ST_CODE, ST_QUOTE, ST_QUOTEBAR,
     ST_BULLET, ST_LINK, ST_STRIKE, ST_CODEBLOCK, ST_HR
 };
 
@@ -175,8 +175,8 @@ static void md_line(MdCtx *c, const wchar_t *s, int n)
     if (s[i] == L'>') {
         int start = i + 1;
         if (start < n && s[start] == L' ') start++;
-        md_putc(c, L'│', ST_QUOTE);
-        md_putc(c, L' ', ST_QUOTE);
+        md_putc(c, L'│', ST_QUOTEBAR);
+        md_putc(c, L' ', ST_QUOTEBAR);
         md_inline(c, s + start, n - start, ST_QUOTE);
         md_nl(c);
         return;
@@ -211,16 +211,51 @@ static void md_line(MdCtx *c, const wchar_t *s, int n)
     md_nl(c);
 }
 
-static void md_style_of(int st, CHARFORMAT2W *cf)
+static int md_is_cjk_bmp(unsigned int c)
 {
+    /* CJK punctuation, kana, unified ideographs, compatibility ideographs,
+       Hangul syllables, and full-width forms. */
+    return (c >= 0x2E80 && c <= 0x9FFF) ||
+           (c >= 0xAC00 && c <= 0xD7AF) ||
+           (c >= 0xF900 && c <= 0xFAFF) ||
+           (c >= 0xFE30 && c <= 0xFE4F) ||
+           (c >= 0xFF00 && c <= 0xFFEF);
+}
+
+/* Returns the number of UTF-16 units in the CJK character at s[i], 1 for a
+   BMP CJK character, 0 for non-CJK. Surrogate pairs are inspected as a
+   codepoint so emoji do not get mistaken for CJK extension characters. */
+static int md_cjk_span(const wchar_t *s, int i, int n)
+{
+    unsigned int c = (unsigned int)s[i];
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n) {
+        unsigned int lo = (unsigned int)s[i + 1];
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            unsigned int cp = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+            return (cp >= 0x20000 && cp <= 0x2FA1F) ? 2 : 0;
+        }
+    }
+    return md_is_cjk_bmp(c) ? 1 : 0;
+}
+
+static void md_style_of(int st, CHARFORMAT2W *cf, int cjk)
+{
+    /* Latin/digits keep the UI or code face; CJK gets a face that actually
+       carries Chinese glyphs. RichEdit does not reliably apply the GDI font
+       fallback chain to a CHARFORMAT face, which used to leave Chinese as
+       hollow boxes in the native preview on some systems. */
+    const wchar_t *face = cjk ? L"Microsoft YaHei UI" :
+        ((st == ST_CODE || st == ST_CODEBLOCK) ? L"Consolas" : L"Segoe UI");
+
     ZeroMemory(cf, sizeof(*cf));
     cf->cbSize = sizeof(*cf);
     cf->dwMask = CFM_SIZE | CFM_COLOR | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE |
-                 CFM_STRIKEOUT | CFM_FACE | CFM_BACKCOLOR;
+                 CFM_STRIKEOUT | CFM_FACE | CFM_CHARSET | CFM_BACKCOLOR;
+    cf->bCharSet = DEFAULT_CHARSET;
     cf->crBackColor = RGB(255, 255, 255);
     cf->crTextColor = RGB(32, 33, 36);
     cf->yHeight = 11 * 20;
-    wcscpy(cf->szFaceName, L"Segoe UI");
+    wcscpy(cf->szFaceName, face);
     switch (st) {
     case ST_H1: cf->yHeight = 24 * 20; cf->dwEffects = CFE_BOLD; cf->crTextColor = RGB(17, 20, 28); break;
     case ST_H2: cf->yHeight = 19 * 20; cf->dwEffects = CFE_BOLD; cf->crTextColor = RGB(17, 20, 28); break;
@@ -235,16 +270,17 @@ static void md_style_of(int st, CHARFORMAT2W *cf)
         cf->yHeight = 10 * 20;
         cf->crTextColor = RGB(180, 40, 90);
         cf->crBackColor = RGB(243, 244, 246);
-        wcscpy(cf->szFaceName, L"Consolas");
         break;
     case ST_CODEBLOCK:
         cf->yHeight = 10 * 20;
         cf->crTextColor = RGB(36, 41, 47);
         cf->crBackColor = RGB(246, 248, 250);
-        wcscpy(cf->szFaceName, L"Consolas");
         break;
     case ST_QUOTE:
         cf->dwEffects = CFE_ITALIC;
+        cf->crTextColor = RGB(95, 99, 104);
+        break;
+    case ST_QUOTEBAR:
         cf->crTextColor = RGB(95, 99, 104);
         break;
     case ST_LINK:
@@ -283,18 +319,30 @@ void md_render(HWND rich, const wchar_t *src)
 
     SendMessageW(rich, WM_SETTEXT, 0, (LPARAM)c.buf);
 
-    md_style_of(ST_NORMAL, &cf);
+    md_style_of(ST_NORMAL, &cf, 0);
     SendMessageW(rich, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
 
     runStart = 0;
     for (i = 1; i <= c.len; i++) {
         if (i == c.len || c.sty[i] != c.sty[runStart]) {
-            CHARRANGE cr;
-            cr.cpMin = runStart;
-            cr.cpMax = i;
-            SendMessageW(rich, EM_EXSETSEL, 0, (LPARAM)&cr);
-            md_style_of(c.sty[runStart], &cf);
-            SendMessageW(rich, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+            int s = runStart;
+            while (s < i) {
+                int len = md_cjk_span(c.buf, s, i);
+                int cjk = len > 0;
+                int e = s + (len > 0 ? len : 1);
+                CHARRANGE cr;
+                while (e < i) {
+                    int next = md_cjk_span(c.buf, e, i);
+                    if ((next > 0) != cjk) break;
+                    e += next > 0 ? next : 1;
+                }
+                cr.cpMin = s;
+                cr.cpMax = e;
+                SendMessageW(rich, EM_EXSETSEL, 0, (LPARAM)&cr);
+                md_style_of(c.sty[runStart], &cf, cjk);
+                SendMessageW(rich, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+                s = e;
+            }
             runStart = i;
         }
     }

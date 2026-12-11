@@ -1674,7 +1674,7 @@ static void show_about(void)
 {
     wchar_t msg[1800];
     _snwprintf(msg, 1800,
-        L"MarkNote 墨记  1.9.4\n\n"
+        L"MarkNote 墨记  1.9.5\n\n"
         L"OneNote 式的 Markdown 笔记本：目录即结构，笔记就是磁盘上的 .md 文件。\n\n"
         L"已打开 %d 个位置（目录或单个 .md）：\n"
         L"  %s\n"
