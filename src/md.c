@@ -374,3 +374,49 @@ void md_render(HWND rich, const wchar_t *src)
     free(c.buf);
     free(c.sty);
 }
+
+static void md_plain_style(CHARFORMAT2W *cf, int cjk, int code)
+{
+    md_style_of(ST_NORMAL, cf, cjk);
+    cf->yHeight = 11 * 20;
+    cf->dwEffects = 0;
+    cf->crTextColor = RGB(32, 33, 36);
+    cf->crBackColor = RGB(255, 255, 255);
+    if (!cjk && code) wcscpy(cf->szFaceName, L"Consolas");
+}
+
+void md_render_plain(HWND rich, const wchar_t *src, int code)
+{
+    const wchar_t *text = src ? src : L"";
+    int len = (int)wcslen(text);
+    int s;
+    CHARFORMAT2W cf;
+
+    if (!IsWindow(rich)) return;
+    SendMessageW(rich, WM_SETTEXT, 0, (LPARAM)text);
+
+    md_plain_style(&cf, 0, code);
+    SendMessageW(rich, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+
+    s = 0;
+    while (s < len) {
+        int span = md_cjk_span(text, s, len);
+        int cjk = span > 0;
+        int e = s + (span > 0 ? span : 1);
+        CHARRANGE cr;
+        while (e < len) {
+            int next = md_cjk_span(text, e, len);
+            if ((next > 0) != cjk) break;
+            e += next > 0 ? next : 1;
+        }
+        cr.cpMin = s;
+        cr.cpMax = e;
+        SendMessageW(rich, EM_EXSETSEL, 0, (LPARAM)&cr);
+        md_plain_style(&cf, cjk, code);
+        SendMessageW(rich, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+        s = e;
+    }
+
+    SendMessageW(rich, EM_SETSEL, 0, 0);
+    SendMessageW(rich, EM_SCROLLCARET, 0, 0);
+}

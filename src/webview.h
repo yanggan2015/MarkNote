@@ -30,6 +30,11 @@ void  wv_render(void *wv, const char *markdownUtf8, const wchar_t *baseUrl);
 void  wv_render_at(void *wv, const char *markdownUtf8, const wchar_t *baseUrl,
                    double scrollRatio);
 
+/* Same, with a rendering mode: "markdown", "text", "code" or "html".
+   Unknown modes fall back to Markdown in the page. */
+void  wv_render_at_mode(void *wv, const char *textUtf8, const wchar_t *baseUrl,
+                        double scrollRatio, const char *mode);
+
 /* Scrolls the rendered page to a 0..1 vertical ratio (used by split sync). */
 void  wv_scroll_to(void *wv, double ratio);
 

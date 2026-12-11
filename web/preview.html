@@ -39,6 +39,9 @@
   .mermaid{background:#fff;margin:1em 0;text-align:center}
   .mermaid svg{max-width:100%;height:auto}
   .img-missing{display:inline-block;padding:8px 12px;border:1px dashed #d0a0a0;border-radius:6px;color:#a04040;font-size:13px}
+  #doc pre.plain{background:#fff;border:0;padding:0;margin:0;white-space:pre-wrap;word-break:break-word;
+    font:14px/1.65 "Cascadia Mono",Consolas,"Microsoft YaHei UI",monospace;color:#1f2328}
+  #doc pre.plain code{background:none;padding:0;font:inherit;border-radius:0}
 </style>
 </head>
 <body>
@@ -110,32 +113,69 @@
     try { mermaid.run({nodes: nodes}); } catch(e) { console.error(e); }
   }
 
-  function render(md, base, scroll){
-    if (!md || !md.trim()){
+  function sanitizeHtml(root){
+    var bad = 'script,iframe,object,embed,link,meta,style';
+    root.querySelectorAll(bad).forEach(function(n){ n.remove(); });
+    root.querySelectorAll('*').forEach(function(el){
+      for (var i = el.attributes.length - 1; i >= 0; i--) {
+        var a = el.attributes[i];
+        if (/^on/i.test(a.name)) el.removeAttribute(a.name);
+        else if ((a.name === 'href' || a.name === 'src') && /^\s*javascript:/i.test(a.value))
+          el.removeAttribute(a.name);
+      }
+    });
+  }
+
+  function renderText(md){
+    var pre = document.createElement('pre');
+    pre.className = 'plain';
+    var code = document.createElement('code');
+    code.textContent = md;
+    pre.appendChild(code);
+    doc.replaceChildren(pre);
+  }
+
+  function renderHtml(md){
+    var parsed = new DOMParser().parseFromString(md, 'text/html');
+    sanitizeHtml(parsed);
+    doc.innerHTML = parsed.body ? parsed.body.innerHTML : '';
+  }
+
+  function render(md, base, scroll, mode){
+    md = md || '';
+    mode = mode || 'markdown';
+    if (!md.trim()){
       doc.innerHTML = '';
       empty.style.display = 'block';
       scrollToRatio(0);
       return;
     }
     empty.style.display = 'none';
-    var html = marked.parse(md);
-    doc.innerHTML = html;
+    if (mode === 'text' || mode === 'code') {
+      renderText(md);
+    } else if (mode === 'html') {
+      renderHtml(md);
+      fixImages(base);
+    } else {
+      var html = marked.parse(md);
+      doc.innerHTML = html;
 
-    // ```mermaid fenced blocks arrive as <pre><code class="language-mermaid">
-    doc.querySelectorAll('pre > code.language-mermaid').forEach(function(code){
-      var box = document.createElement('div');
-      box.className = 'mermaid';
-      box.textContent = code.textContent;
-      code.parentNode.parentNode.replaceChild(box, code.parentNode);
-    });
+      // ```mermaid fenced blocks arrive as <pre><code class="language-mermaid">
+      doc.querySelectorAll('pre > code.language-mermaid').forEach(function(code){
+        var box = document.createElement('div');
+        box.className = 'mermaid';
+        box.textContent = code.textContent;
+        code.parentNode.parentNode.replaceChild(box, code.parentNode);
+      });
 
-    fixImages(base);
-    if (!started){
-      mermaid.initialize({startOnLoad:false, theme:'default', securityLevel:'loose',
-                          flowchart:{htmlLabels:true, curve:'basis'}});
-      started = true;
+      fixImages(base);
+      if (!started){
+        mermaid.initialize({startOnLoad:false, theme:'default', securityLevel:'loose',
+                            flowchart:{htmlLabels:true, curve:'basis'}});
+        started = true;
+      }
+      runMermaid();
     }
-    runMermaid();
     if (typeof scroll === 'number'){
       setTimeout(function(){ scrollToRatio(scroll); }, 80);
       setTimeout(function(){ scrollToRatio(scroll); }, 320);
@@ -144,7 +184,7 @@
 
   function onMessage(data){
     if (!data || data.type !== 'render') return;
-    render(data.md || '', data.base || '', data.scroll);
+    render(data.md || '', data.base || '', data.scroll, data.mode || 'markdown');
   }
 
   if (window.chrome && window.chrome.webview){

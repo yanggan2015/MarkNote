@@ -48,7 +48,9 @@ enum {
     IDC_ASSOC_SETTINGS, IDC_EDITOR2,
     IDC_IMG_MENU, IDC_MORE, IDC_SIDE_NARROW, IDC_SIDE_WIDE, IDC_SIDE_RESET,
     IDC_ZOOM_IN, IDC_ZOOM_OUT, IDC_PANE1, IDC_PANE2, IDC_SPLIT_HALF, IDC_SPLIT_EDIT,
-    IDC_TITLE_COMMIT, IDC_HDRLINE, IDC_RELOAD_EXTERNAL, IDC_OVERWRITE_EXTERNAL
+    IDC_TITLE_COMMIT, IDC_HDRLINE, IDC_RELOAD_EXTERNAL, IDC_OVERWRITE_EXTERNAL,
+    IDC_FMTGRP_MD, IDC_FMTGRP_TEXT, IDC_FMTGRP_DATA, IDC_FMTGRP_WEB,
+    IDC_FMTGRP_CODE, IDC_FMTGRP_DOC, IDC_FMTGRP_ALL, IDC_FMTGRP_RESET
 };
 
 #define IDT_SAVE     1
@@ -117,7 +119,7 @@ static int g_sideVisible = 1, g_focus = 0;
 static int g_sideW = 240, g_sideDrag;
 static int g_splitPct = 60, g_splitDrag;
 static HWND g_pane1, g_pane2;
-static int g_fontPt = 10;
+static int g_fontPt = 11;
 static int g_iconFolder = -1, g_iconNote = -1;
 /* set by "collapse all": the tree must not re-expand a root just because the
    current note lives inside it */
@@ -132,6 +134,9 @@ static int g_haveLastRemoved;
 static time_t g_savedTs;
 static FILETIME g_diskTime;
 static int g_diskKnown = 0, g_extWarned = 0;
+/* Which text formats the directory tree shows. A 64-bit bitmask keeps this
+   cheap to persist and lets the menu flip whole format families at once. */
+static unsigned long long g_fmtMask;
 
 /* second/third window support: --new-instance picks a free slot so each window
    keeps its own settings file and its own single-instance mutex. */
@@ -178,6 +183,194 @@ static const wchar_t *rel_leaf(const wchar_t *rel)
 {
     const wchar_t *p = wcsrchr(rel, L'\\');
     return p ? p + 1 : rel;
+}
+
+/* -------------------------------------------------------- text formats
+   MarkNote is still a Markdown notebook first, but a vault can legitimately
+   contain plain text, JSON, YAML, source code and HTML. Formats are grouped
+   so the menu can offer a short, understandable choice instead of 50 one-off
+   checkboxes. Only extensions in this table are ever offered to the tree. */
+enum {
+    FMT_GROUP_MD = 0, FMT_GROUP_TEXT, FMT_GROUP_DATA,
+    FMT_GROUP_WEB, FMT_GROUP_CODE, FMT_GROUP_DOC, FMT_GROUP_COUNT
+};
+
+typedef struct { const wchar_t *ext; const wchar_t *label; int group; } FmtDef;
+
+static const FmtDef g_fmts[] = {
+    { L".md",       L"Markdown", FMT_GROUP_MD },
+    { L".markdown", L"Markdown", FMT_GROUP_MD },
+    { L".mdown",    L"Markdown", FMT_GROUP_MD },
+    { L".mkd",      L"Markdown", FMT_GROUP_MD },
+
+    { L".txt",      L"纯文本",   FMT_GROUP_TEXT },
+    { L".text",     L"纯文本",   FMT_GROUP_TEXT },
+    { L".log",      L"日志",     FMT_GROUP_TEXT },
+
+    { L".json",     L"JSON",     FMT_GROUP_DATA },
+    { L".jsonc",    L"JSONC",    FMT_GROUP_DATA },
+    { L".yaml",     L"YAML",     FMT_GROUP_DATA },
+    { L".yml",      L"YAML",     FMT_GROUP_DATA },
+    { L".toml",     L"TOML",     FMT_GROUP_DATA },
+    { L".ini",      L"INI",      FMT_GROUP_DATA },
+    { L".conf",     L"配置",     FMT_GROUP_DATA },
+    { L".csv",      L"CSV",      FMT_GROUP_DATA },
+    { L".tsv",      L"TSV",      FMT_GROUP_DATA },
+    { L".xml",      L"XML",      FMT_GROUP_DATA },
+
+    { L".html",     L"HTML",     FMT_GROUP_WEB },
+    { L".htm",      L"HTML",     FMT_GROUP_WEB },
+    { L".css",      L"CSS",      FMT_GROUP_WEB },
+    { L".scss",     L"SCSS",     FMT_GROUP_WEB },
+    { L".less",     L"LESS",     FMT_GROUP_WEB },
+
+    { L".c",        L"C",        FMT_GROUP_CODE },
+    { L".h",        L"C 头文件", FMT_GROUP_CODE },
+    { L".cpp",      L"C++",      FMT_GROUP_CODE },
+    { L".hpp",      L"C++ 头文件", FMT_GROUP_CODE },
+    { L".cs",       L"C#",       FMT_GROUP_CODE },
+    { L".java",     L"Java",     FMT_GROUP_CODE },
+    { L".py",       L"Python",   FMT_GROUP_CODE },
+    { L".js",       L"JavaScript", FMT_GROUP_CODE },
+    { L".mjs",      L"JavaScript", FMT_GROUP_CODE },
+    { L".cjs",      L"JavaScript", FMT_GROUP_CODE },
+    { L".ts",       L"TypeScript", FMT_GROUP_CODE },
+    { L".tsx",      L"TypeScript", FMT_GROUP_CODE },
+    { L".jsx",      L"JavaScript", FMT_GROUP_CODE },
+    { L".go",       L"Go",       FMT_GROUP_CODE },
+    { L".rs",       L"Rust",     FMT_GROUP_CODE },
+    { L".php",      L"PHP",      FMT_GROUP_CODE },
+    { L".rb",       L"Ruby",     FMT_GROUP_CODE },
+    { L".lua",      L"Lua",      FMT_GROUP_CODE },
+    { L".sql",      L"SQL",      FMT_GROUP_CODE },
+    { L".sh",       L"Shell",    FMT_GROUP_CODE },
+    { L".ps1",      L"PowerShell", FMT_GROUP_CODE },
+    { L".bat",      L"Batch",    FMT_GROUP_CODE },
+    { L".cmd",      L"Batch",    FMT_GROUP_CODE },
+    { L".vue",      L"Vue",      FMT_GROUP_CODE },
+    { L".kt",       L"Kotlin",   FMT_GROUP_CODE },
+    { L".swift",    L"Swift",    FMT_GROUP_CODE },
+    { L".dart",     L"Dart",     FMT_GROUP_CODE },
+
+    { L".rst",      L"reStructuredText", FMT_GROUP_DOC },
+    { L".adoc",     L"AsciiDoc", FMT_GROUP_DOC },
+    { L".org",      L"Org",      FMT_GROUP_DOC },
+    { L".tex",      L"LaTeX",    FMT_GROUP_DOC },
+    { L".textile",  L"Textile",  FMT_GROUP_DOC },
+    { L".wiki",     L"Wiki",     FMT_GROUP_DOC }
+};
+
+#define FMT_COUNT ((int)(sizeof(g_fmts) / sizeof(g_fmts[0])))
+
+static int fmt_index_of_name(const wchar_t *name)
+{
+    const wchar_t *dot;
+    int i;
+    if (!name) return -1;
+    dot = wcsrchr(name, L'.');
+    if (!dot || dot == name || !dot[1]) return -1;
+    for (i = 0; i < FMT_COUNT; i++)
+        if (!_wcsicmp(dot, g_fmts[i].ext)) return i;
+    return -1;
+}
+
+static int fmt_index_of_path(const wchar_t *path)
+{
+    return fmt_index_of_name(rel_leaf(path ? path : L""));
+}
+
+static unsigned long long fmt_group_mask(int group)
+{
+    unsigned long long m = 0;
+    int i;
+    for (i = 0; i < FMT_COUNT; i++)
+        if (g_fmts[i].group == group) m |= (1ULL << i);
+    return m;
+}
+
+static int fmt_group_on(int group)
+{
+    unsigned long long m = fmt_group_mask(group);
+    return m && (g_fmtMask & m) == m;
+}
+
+static void fmt_set_default(void)
+{
+    /* Markdown only. Plain text and the other families are one menu click
+       away; a fresh vault stays clean even if it sits in a code folder. */
+    g_fmtMask = fmt_group_mask(FMT_GROUP_MD);
+}
+
+static void fmt_set_all(void)
+{
+    g_fmtMask = (FMT_COUNT >= 64) ? ~0ULL : ((1ULL << FMT_COUNT) - 1);
+}
+
+static int fmt_path_enabled(const wchar_t *path)
+{
+    int i = fmt_index_of_path(path);
+    return i >= 0 && (g_fmtMask & (1ULL << i)) != 0;
+}
+
+static int fmt_path_is_markdown(const wchar_t *path)
+{
+    int i = fmt_index_of_path(path);
+    return i >= 0 && g_fmts[i].group == FMT_GROUP_MD;
+}
+
+static const wchar_t *fmt_ext_for_path(const wchar_t *path)
+{
+    int i = fmt_index_of_path(path);
+    return i >= 0 ? g_fmts[i].ext : L".md";
+}
+
+static const wchar_t *fmt_name_for_path(const wchar_t *path)
+{
+    int i = fmt_index_of_path(path);
+    return i >= 0 ? g_fmts[i].label : L"未选择";
+}
+
+static const char *fmt_render_mode(const wchar_t *path)
+{
+    int i = fmt_index_of_path(path);
+    if (i < 0) return "text";
+    if (g_fmts[i].group == FMT_GROUP_MD) return "markdown";
+    if (!_wcsicmp(g_fmts[i].ext, L".html") || !_wcsicmp(g_fmts[i].ext, L".htm"))
+        return "html";
+    if (g_fmts[i].group == FMT_GROUP_TEXT) return "text";
+    return "code";
+}
+
+/* Title / tree stem: Markdown hides .md like OneNote page names; other
+   formats keep their extension so notes.json and notes.txt stay distinct. */
+static void fmt_stem(const wchar_t *name, wchar_t *out, int cap)
+{
+    _snwprintf(out, (size_t)cap, L"%s", name ? name : L"");
+    if (fmt_index_of_name(out) >= 0) {
+        wchar_t *dot = wcsrchr(out, L'.');
+        if (dot && dot != out) *dot = 0;
+    }
+    out[cap - 1] = 0;
+}
+
+static void fmt_note_label(const wchar_t *path, wchar_t *out, int cap)
+{
+    const wchar_t *leaf = rel_leaf(path ? path : L"");
+    if (fmt_path_is_markdown(path)) fmt_stem(leaf, out, cap);
+    else _snwprintf(out, (size_t)cap, L"%s", leaf);
+    out[cap - 1] = 0;
+}
+
+static int fmt_skip_dir(const wchar_t *name)
+{
+    /* These are tool folders, not note folders. Skipping them keeps a code
+       project from turning the tree into thousands of dependency files. */
+    return !_wcsicmp(name, L"node_modules") ||
+           !_wcsicmp(name, L"__pycache__") ||
+           !_wcsicmp(name, L".venv") ||
+           !_wcsicmp(name, L"venv") ||
+           !_wcsicmp(name, L".git") ||
+           !_wcsicmp(name, L".svn");
 }
 
 static int path_is_abs(const wchar_t *p)
@@ -586,12 +779,12 @@ static int list_entries(const wchar_t *dir, Entry *ents, int max)
         if (n >= max) break;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (!_wcsicmp(fd.cFileName, L".trash")) continue;
+            if (fmt_skip_dir(fd.cFileName)) continue;
             _snwprintf(ents[n].name, 260, L"%s", fd.cFileName);
             ents[n].isDir = 1;
             n++;
         } else {
-            size_t L = wcslen(fd.cFileName);
-            if (L > 3 && !_wcsicmp(fd.cFileName + L - 3, L".md")) {
+            if (fmt_path_enabled(fd.cFileName)) {
                 _snwprintf(ents[n].name, 260, L"%s", fd.cFileName);
                 ents[n].isDir = 0;
                 n++;
@@ -694,8 +887,7 @@ static void build_dir(const wchar_t *rel, HTREEITEM parent, int depth)
             }
         } else {
             g_noteCount++;
-            _snwprintf(label, 300, L"%s", ents[i].name);
-            label[wcslen(label) - 3] = 0; /* strip .md */
+            fmt_note_label(ents[i].name, label, 300);
             tree_add(parent, TVI_LAST, label, childRel, 0, 0, 0);
         }
     }
@@ -773,10 +965,8 @@ static void rebuild_tree(void)
         _snwprintf(label, 600, L"搜索结果：%d 篇", n);
         rootH = tree_add(TVI_ROOT, TVI_LAST, label, L"", 1, 1, 0);
         for (i = 0; i < n; i++) {
-            wchar_t shown[MAX_REL + 300], tmp[MAX_REL];
-            display_label(rels[i], tmp, MAX_REL);
-            _snwprintf(shown, MAX_REL + 300, L"%s", tmp);
-            if (wcslen(shown) > 3) shown[wcslen(shown) - 3] = 0;
+            wchar_t shown[MAX_REL + 300];
+            display_label(rels[i], shown, MAX_REL + 300);
             tree_add(rootH, TVI_LAST, shown, rels[i], 0, 0, 0);
         }
     } else {
@@ -784,15 +974,14 @@ static void rebuild_tree(void)
         if (g_recentN && !g_filter[0]) {
             HTREEITEM rh = NULL;
             for (ri = 0; ri < g_recentN; ri++) {
-                wchar_t shown[MAX_REL + 300], tmp[MAX_REL];
+                wchar_t shown[MAX_REL + 300];
                 int before = g_nodeN;
                 /* the list lives inside the workspace tree, so only entries that
                    belong to an open place are shown here */
                 if (root_owning(g_recent[ri]) < 0) continue;
+                if (!fmt_path_enabled(g_recent[ri])) continue;
                 if (!rh) rh = tree_add(TVI_ROOT, TVI_LAST, L"最近打开", L"", 1, 1, 0);
-                display_label(g_recent[ri], tmp, MAX_REL);
-                _snwprintf(shown, MAX_REL + 300, L"%s", tmp);
-                if (wcslen(shown) > 3) shown[wcslen(shown) - 3] = 0;
+                display_label(g_recent[ri], shown, MAX_REL + 300);
                 tree_add(rh, TVI_LAST, shown, g_recent[ri], 0, 0, 0);
                 if (g_nodeN > before) g_nodes[before].isRecent = 1;
             }
@@ -800,8 +989,8 @@ static void rebuild_tree(void)
         for (ri = 0; ri < g_rootN; ri++) {
             if (g_roots[ri].isFile) {
                 wchar_t leaf[300];
-                _snwprintf(leaf, 300, L"%s", rel_leaf(g_roots[ri].path));
-                if (wcslen(leaf) > 3) leaf[wcslen(leaf) - 3] = 0;
+                if (!fmt_path_enabled(g_roots[ri].path)) continue;
+                fmt_note_label(g_roots[ri].path, leaf, 300);
                 tree_add(TVI_ROOT, TVI_LAST, leaf, g_roots[ri].path, 0, 0, 1);
                 g_noteCount++;
             } else {
@@ -903,7 +1092,8 @@ static void update_status(void)
         _snwprintf(t, 64, L"已保存 %02d:%02d:%02d", lt->tm_hour, lt->tm_min, lt->tm_sec);
     } else _snwprintf(t, 64, L"已打开");
 
-    _snwprintf(buf, 300, L"%s   ·   %d 字   ·   %d 行%s", t, len, lines,
+    _snwprintf(buf, 300, L"%s   ·   %s   ·   %d 字   ·   %d 行%s", t,
+               fmt_name_for_path(g_curNote), len, lines,
                g_autosave ? L"" : L"   ·   自动保存已关");
     if (g_dual && g_curNote2[0]) {
         wchar_t extra[120];
@@ -933,6 +1123,8 @@ static void action_restore_hidden(void);
 static void action_open_file(void);
 static void action_open_parent(void);
 static void note_dir(wchar_t *out, int cap);
+static HMENU build_menu(void);
+static void refresh_menu(void);
 #ifdef UI_BRIDGE_ENABLE
 static int state_provider(char *buf, int cap);
 #endif
@@ -969,7 +1161,10 @@ static void render_preview(void)
     text = (wchar_t *)malloc(sizeof(wchar_t) * (n + 8));
     if (!text) return;
     GetWindowTextW(g_editor, text, n + 1);
-    md_render(g_preview, text);
+    if (fmt_path_is_markdown(g_curNote))
+        md_render(g_preview, text);
+    else
+        md_render_plain(g_preview, text, strcmp(fmt_render_mode(g_curNote), "text") != 0);
     free(text);
 }
 
@@ -1098,7 +1293,8 @@ static void render_rendered(void)
     if (!u8) return;
     note_base_url(base, MAX_PATH_LEN + 16);
     ratio = (g_viewMode == 1) ? editor_scroll_ratio() : 0.0;
-    wv_render_at(g_wv, u8, base, ratio);
+    wv_render_at_mode(g_wv, u8, base, ratio,
+                      g_curNote[0] ? fmt_render_mode(g_curNote) : "markdown");
     free(u8);
 }
 
@@ -1107,16 +1303,14 @@ static void update_pane_labels(void)
     wchar_t b[400], leaf[300];
     if (!g_pane1 || !g_pane2) return;
     if (g_curNote[0]) {
-        _snwprintf(leaf, 300, L"%s", rel_leaf(g_curNote));
-        if (wcslen(leaf) > 3) leaf[wcslen(leaf) - 3] = 0;
+        fmt_note_label(g_curNote, leaf, 300);
         _snwprintf(b, 400, L"主 · %s%s", leaf, g_dirty ? L"  ●" : L"");
     } else {
         wcscpy(b, L"主 · 未打开");
     }
     set_label(g_pane1, b);
     if (g_curNote2[0]) {
-        _snwprintf(leaf, 300, L"%s", rel_leaf(g_curNote2));
-        if (wcslen(leaf) > 3) leaf[wcslen(leaf) - 3] = 0;
+        fmt_note_label(g_curNote2, leaf, 300);
         _snwprintf(b, 400, L"副 · %s%s", leaf, g_dirty2 ? L"  ●" : L"");
     } else {
         wcscpy(b, L"副 · 未打开");
@@ -1132,12 +1326,7 @@ static const wchar_t *active_note_path(void)
 
 static void leaf_stem(const wchar_t *path, wchar_t *out, int cap)
 {
-    size_t n;
-    if (!path) path = L"";
-    _snwprintf(out, (size_t)cap, L"%s", rel_leaf(path));
-    n = wcslen(out);
-    if (n > 3 && !_wcsicmp(out + n - 3, L".md")) out[n - 3] = 0;
-    out[cap - 1] = 0;
+    fmt_stem(rel_leaf(path ? path : L""), out, cap);
 }
 
 static void update_header(void)
@@ -1148,7 +1337,7 @@ static void update_header(void)
     if (!cur[0]) {
         set_label(g_title, L"选择或新建一篇笔记");
         EnableWindow(g_title, FALSE);
-        set_label(g_path, g_rootN ? L"" : L"文件 > 打开目录，或把 .md 文件直接拖进来");
+        set_label(g_path, g_rootN ? L"" : L"文件 > 打开目录，或把文本文件直接拖进来");
         return;
     }
     EnableWindow(g_title, TRUE);
@@ -1335,7 +1524,11 @@ static void title_commit(void)
     while (typed[start] == L' ' || typed[start] == L'\t') start++;
     n = wcslen(typed);
     while (n > (size_t)start && (typed[n - 1] == L' ' || typed[n - 1] == L'\t')) typed[--n] = 0;
-    if (n > 3 && !_wcsicmp(typed + n - 3, L".md")) typed[n - 3] = 0;
+    {
+        wchar_t stem[300];
+        fmt_stem(typed, stem, 300);
+        wcscpy(typed, stem);
+    }
 
     for (i = start; typed[i] && o < 240; i++) {
         wchar_t c = typed[i];
@@ -1366,7 +1559,7 @@ static void title_commit(void)
     _snwprintf(oldPath, MAX_PATH_LEN, L"%s", cur);
     rel_parent(oldPath, parent, MAX_PATH_LEN);
     if (!parent[0]) { update_header(); return; }
-    unique_name(parent, clean, L".md", finalName, 300);
+    unique_name(parent, clean, fmt_ext_for_path(cur), finalName, 300);
     wjoin(newPath, MAX_PATH_LEN, parent, finalName);
     if (path_exists(newPath)) {
         update_header();
@@ -1646,7 +1839,7 @@ static void show_keys(void)
         L"  Ctrl+Shift+N      新建文件夹\n"
         L"  Ctrl+S            保存（焦点在哪个编辑区就存哪个）\n"
         L"  Ctrl+O            打开目录加入工作区\n"
-        L"  Ctrl+Shift+O      打开任意 .md 文件\n"
+        L"  Ctrl+Shift+O      打开任意文本文件\n"
         L"  Ctrl+Shift+Delete 从列表移除（不动磁盘文件）\n"
         L"  F2 / Delete       改标题（即文件名）/ 删除（进 .trash，可撤销）\n\n"
         L"查看\n"
@@ -1674,19 +1867,20 @@ static void show_about(void)
 {
     wchar_t msg[1800];
     _snwprintf(msg, 1800,
-        L"MarkNote 墨记  1.9.5\n\n"
-        L"OneNote 式的 Markdown 笔记本：目录即结构，笔记就是磁盘上的 .md 文件。\n\n"
-        L"已打开 %d 个位置（目录或单个 .md）：\n"
+        L"MarkNote 墨记  1.10.0\n\n"
+        L"OneNote 式的 Markdown 笔记本：目录即结构，笔记就是磁盘上的文本文件。\n\n"
+        L"已打开 %d 个位置（目录或单个文本文件）：\n"
         L"  %s\n"
         L"AI 桥接：127.0.0.1:%d（/ui-tree /state /action /logs）\n\n"
         L"Ctrl+N 新建 · Ctrl+Shift+N 新建文件夹 · Ctrl+S 保存\n"
-        L"Ctrl+O 打开目录 · Ctrl+Shift+O 打开 .md 文件\n"
+        L"Ctrl+O 打开目录 · Ctrl+Shift+O 打开文本文件\n"
         L"Ctrl+Shift+Delete 从列表移除 · F5 刷新 · Ctrl+B 显示/隐藏目录\n"
         L"F9 编辑/分栏/纯文本/渲染 · F11 专注 · Ctrl+F 搜索 · Ctrl+E 原文↔渲染\n"
         L"F2 改标题（即文件名） · Del 删除（进 .trash，可撤销）\n"
         L"Ctrl+Shift+B 折叠/展开全部位置 · Ctrl+Alt+↑/↓ 调整位置顺序\n"
-        L"Ctrl+\\ 双栏并排两篇 · 拖动条目到文件夹即可搬家 · F1 全部快捷键\n\n"
-        L"工作区可以同时放多个目录和散落在任意路径的 .md 文件；\n"
+        L"Ctrl+\\ 双栏并排两篇 · 拖动条目到文件夹即可搬家 · F1 全部快捷键\n"
+        L"「格式」菜单控制目录显示的文本格式（默认 Markdown）\n\n"
+        L"工作区可以同时放多个目录和散落在任意路径的文本文件；\n"
         L"右击任一条目可从列表移除，文件本身不动，随时可恢复。\n"
         L"保存方式：先写临时文件再原子替换，断电不会写坏笔记；\n"
         L"编码兼容：UTF-8 / UTF-8 BOM / UTF-16LE / GBK 都能读，统一存 UTF-8。",
@@ -2025,7 +2219,7 @@ static int remove_place(int idx)
 static void open_path(const wchar_t *path)
 {
     wchar_t buf[MAX_PATH_LEN];
-    int idx, owner;
+    int idx, owner, fi;
 
     if (!path || !path[0]) return;
     _snwprintf(buf, MAX_PATH_LEN, L"%s", path);
@@ -2056,6 +2250,17 @@ static void open_path(const wchar_t *path)
     }
 
     owner = root_owning(buf);
+    fi = fmt_index_of_path(buf);
+    if (fi < 0) {
+        set_label(g_status, L"这不是支持的文本格式；可在「格式」菜单启用更多文本类型");
+        return;
+    }
+    if (!(g_fmtMask & (1ULL << fi))) {
+        /* explicitly opening a file is a strong signal: reveal its family too */
+        g_fmtMask |= fmt_group_mask(g_fmts[fi].group);
+        save_settings();
+        refresh_menu();
+    }
     if (root_index_of(buf) < 0 && owner < 0) {
         if (g_rootN >= MAX_ROOTS) {
             set_label(g_status, L"打开的位置太多（上限 16 个），先移除几个");
@@ -2083,7 +2288,7 @@ static void action_open_folder(void)
     memset(picked, 0, sizeof(picked));
     bi.hwndOwner = g_main;
     bi.pszDisplayName = shown;
-    bi.lpszTitle = L"选择一个目录加入工作区（可以加多个，也可以只加单个 .md）";
+    bi.lpszTitle = L"选择一个目录加入工作区（可加多个；文本格式在「格式」菜单选择）";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     /* BIF_NEWDIALOGSTYLE needs OLE initialized, otherwise SHBrowseForFolder
        fails immediately and no dialog is ever shown. */
@@ -2101,13 +2306,52 @@ static void action_open_folder(void)
     SetForegroundWindow(g_main);
 }
 
+static void append_filter_field(wchar_t *out, int *pos, int cap, const wchar_t *s)
+{
+    int n = (int)wcslen(s);
+    if (n > 0 && *pos + n < cap - 1) {
+        memcpy(out + *pos, s, (size_t)n * sizeof(wchar_t));
+        *pos += n;
+    }
+}
+
+/* Build the Open dialog filter from the same table the tree uses, so every
+   supported family is reachable without falling back to "all files". */
+static void make_open_filter(wchar_t *out, int cap)
+{
+    wchar_t spec[4096];
+    int i, sp = 0, pos = 0;
+
+    spec[0] = 0;
+    for (i = 0; i < FMT_COUNT; i++) {
+        append_filter_field(spec, &sp, 4096, i ? L";" : L"");
+        append_filter_field(spec, &sp, 4096, L"*");
+        append_filter_field(spec, &sp, 4096, g_fmts[i].ext);
+    }
+    spec[sp] = 0;
+
+    append_filter_field(out, &pos, cap, L"支持的文本文件");
+    out[pos++] = 0;
+    append_filter_field(out, &pos, cap, spec);
+    out[pos++] = 0;
+    append_filter_field(out, &pos, cap, L"Markdown (*.md;*.markdown;*.mdown;*.mkd)");
+    out[pos++] = 0;
+    append_filter_field(out, &pos, cap, L"*.md;*.markdown;*.mdown;*.mkd");
+    out[pos++] = 0;
+    append_filter_field(out, &pos, cap, L"所有文件 (*.*)");
+    out[pos++] = 0;
+    append_filter_field(out, &pos, cap, L"*.*");
+    out[pos++] = 0;
+    out[pos] = 0;
+}
+
 static void action_open_file(void)
 {
     OPENFILENAMEW ofn;
     wchar_t file[MAX_PATH_LEN];
-    static const wchar_t filter[] =
-        L"Markdown (*.md)\0*.md\0文本 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0";
+    wchar_t filter[8192];
 
+    make_open_filter(filter, 8192);
     file[0] = 0;
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
@@ -2115,7 +2359,7 @@ static void action_open_file(void)
     ofn.lpstrFilter = filter;
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH_LEN;
-    ofn.lpstrTitle = L"打开一个 Markdown 文件（可以来自任何路径）";
+    ofn.lpstrTitle = L"打开一个文本文件（可以来自任何路径）";
     ofn.lpstrInitialDir = g_root[0] ? g_root : NULL;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     if (GetOpenFileNameW(&ofn)) open_path(file);
@@ -3282,11 +3526,12 @@ static const char *view_name(void)
 
 static int state_provider(char *buf, int cap)
 {
-    char rootEsc[2200], curEsc[1200], qEsc[400], cur2Esc[2200];
+    char rootEsc[2200], curEsc[1200], qEsc[400], cur2Esc[2200], fmtEsc[64];
     json_esc_w(g_root, rootEsc, sizeof(rootEsc));
     json_esc_w(g_curNote, curEsc, sizeof(curEsc));
     json_esc_w(g_curNote2, cur2Esc, sizeof(cur2Esc));
     json_esc_w(g_filter, qEsc, sizeof(qEsc));
+    json_esc_w(fmt_name_for_path(g_curNote), fmtEsc, sizeof(fmtEsc));
     return snprintf(buf, cap,
         "{\"root\":\"%s\",\"roots\":%d,\"hidden\":%d,"
         "\"note_count\":%d,\"folder_count\":%d,"
@@ -3295,7 +3540,8 @@ static int state_provider(char *buf, int cap)
         "\"trash_count\":%d,\"saved_ts\":%ld,\"bridge_port\":%d,"
         "\"sidebar\":%s,\"focus\":%s,\"recent\":%d,\"collapsed\":%d,"
         "\"dual\":%s,\"current_path2\":\"%s\",\"dirty2\":%s,"
-        "\"sidebar_w\":%d,\"font_pt\":%d,\"split_pct\":%d}",
+        "\"sidebar_w\":%d,\"font_pt\":%d,\"split_pct\":%d,"
+        "\"format\":\"%s\",\"formats\":\"%llu\"}",
         rootEsc, g_rootN, g_hiddenN, g_noteCount, g_folderCount, curEsc,
         g_dirty ? "true" : "false", g_autosave ? "true" : "false", view_name(),
         GetWindowTextLengthW(g_editor),
@@ -3303,7 +3549,7 @@ static int state_provider(char *buf, int cap)
         qEsc, g_hits, g_trashCount, (long)g_savedTs, g_uiPort,
         g_sideVisible ? "true" : "false", g_focus ? "true" : "false", g_recentN, g_collapsedN,
         g_dual ? "true" : "false", cur2Esc, g_dirty2 ? "true" : "false",
-        g_sideW, g_fontPt, g_splitPct);
+        g_sideW, g_fontPt, g_splitPct, fmtEsc, g_fmtMask);
 }
 
 #endif
@@ -3631,7 +3877,15 @@ static void create_ui(void)
             { IDC_DUAL_OPEN, "cmd.dual_open" },
             { IDC_KEYS, "cmd.keys" },
             { IDC_ASSOC_SETTINGS, "cmd.assoc_settings" },
-            { IDC_TITLE_COMMIT, "cmd.title_commit" }
+            { IDC_TITLE_COMMIT, "cmd.title_commit" },
+            { IDC_FMTGRP_MD, "cmd.fmt_md" },
+            { IDC_FMTGRP_TEXT, "cmd.fmt_text" },
+            { IDC_FMTGRP_DATA, "cmd.fmt_data" },
+            { IDC_FMTGRP_WEB, "cmd.fmt_web" },
+            { IDC_FMTGRP_CODE, "cmd.fmt_code" },
+            { IDC_FMTGRP_DOC, "cmd.fmt_doc" },
+            { IDC_FMTGRP_ALL, "cmd.fmt_all" },
+            { IDC_FMTGRP_RESET, "cmd.fmt_reset" }
         };
         size_t ci;
         for (ci = 0; ci < sizeof(cmds) / sizeof(cmds[0]); ci++) {
@@ -3961,6 +4215,7 @@ static void load_settings(void)
     wchar_t ini[MAX_PATH_LEN], buf[MAX_PATH_LEN], *text = NULL;
     int i, n;
 
+    if (!g_fmtMask) fmt_set_default();
     settings_path(ini, MAX_PATH_LEN);
 
     if (read_text(ini, &text)) {
@@ -4023,6 +4278,15 @@ static void load_settings(void)
         g_splitPct = ini_get_int(text, L"app", L"split", 60);
         if (g_splitPct < 30) g_splitPct = 30;
         if (g_splitPct > 75) g_splitPct = 75;
+        if (ini_get(text, L"app", L"formats", buf, MAX_PATH_LEN)) {
+            wchar_t *end = NULL;
+            unsigned long long m = wcstoull(buf, &end, 10);
+            if (end && end != buf) {
+                unsigned long long valid = (FMT_COUNT >= 64) ? ~0ULL : ((1ULL << FMT_COUNT) - 1);
+                g_fmtMask = m & valid;
+            }
+        }
+        if (!g_fmtMask) fmt_set_default();
         if (ini_get(text, L"app", L"last", buf, MAX_PATH_LEN) && path_exists(buf))
             _snwprintf(g_curNote, MAX_REL, L"%s", buf);
         free(text);
@@ -4070,8 +4334,9 @@ static void save_settings(void)
     ini_put(h, L"[expanded]\ncount=%d\n", g_expandedN);
     for (i = 0; i < g_expandedN; i++) ini_put(h, L"e%d=%s\n", i, g_expanded[i]);
     ini_put(h, L"[app]\nlast=%s\n", g_curNote);
-    ini_put(h, L"autosave=%d\nview=%d\nsidebar=%d\nside_w=%d\nfont_pt=%d\nsplit=%d\n",
-            g_autosave, g_viewMode, g_sideVisible, g_sideW, g_fontPt, g_splitPct);
+    ini_put(h, L"autosave=%d\nview=%d\nsidebar=%d\nside_w=%d\nfont_pt=%d\nsplit=%d\nformats=%llu\n",
+            g_autosave, g_viewMode, g_sideVisible, g_sideW, g_fontPt, g_splitPct,
+            g_fmtMask);
     if (g_main && GetWindowRect(g_main, &wr)) {
         ini_put(h, L"x=%ld\ny=%ld\nw=%ld\nh=%ld\n",
                 (long)wr.left, (long)wr.top,
@@ -4118,9 +4383,11 @@ static void rename_apply(HTREEITEM item, const wchar_t *newLabel)
         else _snwprintf(newRel, MAX_REL, L"%s", clean);
     } else {
         wchar_t parent[MAX_REL], base[300];
-        size_t L = wcslen(clean);
+        const wchar_t *ext = fmt_ext_for_path(n->rel);
+        size_t L = wcslen(clean), el = wcslen(ext);
         _snwprintf(base, 300, L"%s", clean);
-        if (L < 3 || _wcsicmp(base + (L > 3 ? L - 3 : 0), L".md")) _snwprintf(base, 300, L"%s.md", clean);
+        if (L < el || _wcsicmp(base + (L >= el ? L - el : 0), ext) != 0)
+            _snwprintf(base, 300, L"%s%s", clean, ext);
         rel_parent(n->rel, parent, MAX_REL);
         if (parent[0]) _snwprintf(newRel, MAX_REL, L"%s\\%s", parent, base);
         else _snwprintf(newRel, MAX_REL, L"%s", base);
@@ -4154,10 +4421,80 @@ static void rename_apply(HTREEITEM item, const wchar_t *newLabel)
     } else set_label(g_status, L"改名失败");
 }
 
+static const wchar_t *format_group_name(int group)
+{
+    switch (group) {
+    case FMT_GROUP_MD: return L"Markdown";
+    case FMT_GROUP_TEXT: return L"纯文本";
+    case FMT_GROUP_DATA: return L"数据与配置";
+    case FMT_GROUP_WEB: return L"网页与样式";
+    case FMT_GROUP_CODE: return L"编程代码";
+    default: return L"其他文档";
+    }
+}
+
+static const wchar_t *format_group_menu_text(int group)
+{
+    switch (group) {
+    case FMT_GROUP_MD: return L"Markdown 笔记（.md / .markdown）";
+    case FMT_GROUP_TEXT: return L"纯文本与日志（.txt / .log）";
+    case FMT_GROUP_DATA: return L"数据与配置（.json / .yaml / .csv …）";
+    case FMT_GROUP_WEB: return L"网页与样式（.html / .css …）";
+    case FMT_GROUP_CODE: return L"编程代码（.c / .py / .js …）";
+    default: return L"其他文档（.rst / .adoc / .tex …）";
+    }
+}
+
+static void format_apply_mask(unsigned long long mask, const wchar_t *what)
+{
+    wchar_t msg[300];
+    if (!mask) return;
+    g_fmtMask = mask;
+    save_settings();
+    rebuild_tree();
+    refresh_menu();
+    update_header();
+    update_status();
+    if (what) {
+        if (g_curNote[0] && !fmt_path_enabled(g_curNote))
+            _snwprintf(msg, 300, L"目录显示：%s · 当前文档仍打开，但已不在目录中", what);
+        else
+            _snwprintf(msg, 300, L"目录显示：%s", what);
+        set_label(g_status, msg);
+    }
+}
+
+static void format_toggle_group(int group)
+{
+    unsigned long long m = fmt_group_mask(group);
+    unsigned long long next = fmt_group_on(group) ? (g_fmtMask & ~m) : (g_fmtMask | m);
+    wchar_t msg[160];
+
+    if (!next) {
+        set_label(g_status, L"至少保留一种文本格式，目录不能全部为空");
+        return;
+    }
+    _snwprintf(msg, 160, L"%s", format_group_name(group));
+    format_apply_mask(next, msg);
+}
+
+static void refresh_menu(void)
+{
+    HMENU old;
+    if (!g_main) return;
+    old = g_menu;
+    g_menu = build_menu();
+    SetMenu(g_main, g_menu);
+    DrawMenuBar(g_main);
+    if (old) DestroyMenu(old);
+}
+
 static HMENU build_menu(void)
 {
     HMENU bar = CreateMenu(), f = CreatePopupMenu(), e = CreatePopupMenu();
     HMENU v = CreatePopupMenu(), h = CreatePopupMenu(), ins = CreatePopupMenu();
+    HMENU fm = CreatePopupMenu();
+    int g;
 
     AppendMenuW(f, MF_STRING, IDC_NEWNOTE, L"新建笔记\tCtrl+N");
     AppendMenuW(f, MF_STRING, IDC_NEWFOLDER, L"新建文件夹\tCtrl+Shift+N");
@@ -4222,6 +4559,22 @@ static HMENU build_menu(void)
     AppendMenuW(v, MF_STRING, IDC_ZOOM_IN, L"放大字号\tCtrl+=");
     AppendMenuW(v, MF_STRING, IDC_ZOOM_OUT, L"缩小字号\tCtrl+-");
 
+    AppendMenuW(fm, MF_STRING | MF_DISABLED, 0, L"勾选后，左侧目录才显示这一类文件");
+    AppendMenuW(fm, MF_SEPARATOR, 0, NULL);
+    for (g = 0; g < FMT_GROUP_COUNT; g++) {
+        static const UINT ids[FMT_GROUP_COUNT] = {
+            IDC_FMTGRP_MD, IDC_FMTGRP_TEXT, IDC_FMTGRP_DATA,
+            IDC_FMTGRP_WEB, IDC_FMTGRP_CODE, IDC_FMTGRP_DOC
+        };
+        AppendMenuW(fm, MF_STRING | (fmt_group_on(g) ? MF_CHECKED : 0),
+                    ids[g], format_group_menu_text(g));
+    }
+    AppendMenuW(fm, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(fm, MF_STRING, IDC_FMTGRP_ALL, L"启用全部文本格式");
+    AppendMenuW(fm, MF_STRING, IDC_FMTGRP_RESET, L"仅显示 Markdown");
+    AppendMenuW(fm, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(fm, MF_STRING, IDC_REFRESH, L"重新扫描目录\tF5");
+
     AppendMenuW(h, MF_STRING, IDC_KEYS, L"快捷键一览\tF1");
     AppendMenuW(h, MF_STRING, IDC_ABOUT, L"关于 MarkNote…");
 
@@ -4231,6 +4584,7 @@ static HMENU build_menu(void)
 
 
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)v, L"视图");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)fm, L"格式");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)ins, L"插入");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)h, L"帮助");
     return bar;
@@ -4644,6 +4998,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         case IDC_OPEN: action_open_folder(); break;
         case IDC_OPENFILE: action_open_file(); break;
+        case IDC_FMTGRP_MD: format_toggle_group(FMT_GROUP_MD); break;
+        case IDC_FMTGRP_TEXT: format_toggle_group(FMT_GROUP_TEXT); break;
+        case IDC_FMTGRP_DATA: format_toggle_group(FMT_GROUP_DATA); break;
+        case IDC_FMTGRP_WEB: format_toggle_group(FMT_GROUP_WEB); break;
+        case IDC_FMTGRP_CODE: format_toggle_group(FMT_GROUP_CODE); break;
+        case IDC_FMTGRP_DOC: format_toggle_group(FMT_GROUP_DOC); break;
+        case IDC_FMTGRP_ALL:
+            fmt_set_all();
+            format_apply_mask(g_fmtMask, L"全部文本格式");
+            break;
+        case IDC_FMTGRP_RESET:
+            fmt_set_default();
+            format_apply_mask(g_fmtMask, L"仅 Markdown");
+            break;
         case IDC_RELOAD_EXTERNAL: reload_external_version(); break;
         case IDC_OVERWRITE_EXTERNAL: overwrite_external_version(); break;
         case IDC_REMOVE_LIST: action_remove_from_list(); break;

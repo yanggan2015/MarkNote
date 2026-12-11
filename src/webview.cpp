@@ -169,6 +169,7 @@ struct Wv {
     bool ready = false;
     int width = 0, height = 0;
     std::string pending;
+    std::string pendingMode;
     std::wstring pendingBase;
     double pendingScroll = 0.0;
     bool hasPending = false;
@@ -342,7 +343,8 @@ static void ApplyPending(Wv *wv)
     char scroll[32];
     if (!wv || !wv->ready || !wv->webview || !wv->hasPending) return;
     snprintf(scroll, sizeof(scroll), "%.6f", wv->pendingScroll);
-    std::string msg = "{\"type\":\"render\",\"md\":\"" + JsonEscape(wv->pending) + "\",\"base\":\"" +
+    std::string msg = "{\"type\":\"render\",\"mode\":\"" + JsonEscape(wv->pendingMode) +
+                      "\",\"md\":\"" + JsonEscape(wv->pending) + "\",\"base\":\"" +
                       JsonEscape(Utf8(wv->pendingBase)) + "\",\"scroll\":" + scroll + "}";
     std::wstring wmsg = Wide(msg);
     wv->webview->PostWebMessageAsJson(wmsg.c_str());
@@ -379,9 +381,16 @@ void wv_render(void *handle, const char *markdownUtf8, const wchar_t *baseUrl)
 void wv_render_at(void *handle, const char *markdownUtf8, const wchar_t *baseUrl,
                   double scrollRatio)
 {
+    wv_render_at_mode(handle, markdownUtf8, baseUrl, scrollRatio, "markdown");
+}
+
+void wv_render_at_mode(void *handle, const char *textUtf8, const wchar_t *baseUrl,
+                       double scrollRatio, const char *mode)
+{
     Wv *wv = (Wv *)handle;
     if (!wv) return;
-    wv->pending = markdownUtf8 ? markdownUtf8 : "";
+    wv->pending = textUtf8 ? textUtf8 : "";
+    wv->pendingMode = (mode && mode[0]) ? mode : "markdown";
     wv->pendingBase = baseUrl ? baseUrl : L"";
     if (scrollRatio < 0.0) scrollRatio = 0.0;
     if (scrollRatio > 1.0) scrollRatio = 1.0;
