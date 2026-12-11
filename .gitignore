@@ -1,0 +1,19 @@
+# 构建产物
+build/
+dist/
+*.o
+*.exe
+*.zip
+
+# 本地状态与临时文件
+.trash/
+*.~new
+state*.ini
+*.log
+
+# Python
+__pycache__/
+*.pyc
+
+# 调试脚本（保留 probe*.py 回归探针）
+tools/_*.py
