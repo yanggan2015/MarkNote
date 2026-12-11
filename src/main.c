@@ -1674,7 +1674,7 @@ static void show_about(void)
 {
     wchar_t msg[1800];
     _snwprintf(msg, 1800,
-        L"MarkNote 墨记  1.9.3\n\n"
+        L"MarkNote 墨记  1.9.4\n\n"
         L"OneNote 式的 Markdown 笔记本：目录即结构，笔记就是磁盘上的 .md 文件。\n\n"
         L"已打开 %d 个位置（目录或单个 .md）：\n"
         L"  %s\n"
@@ -3431,15 +3431,15 @@ static void create_ui(void)
     g_brushPane = CreateSolidBrush(RGB(246, 247, 249));
 
     /* The page title is an edit field, not a label: OneNote's Ctrl+N lands in
-       the title, and here the title is the .md file name. It sits on its own
-       row under the workspace action bar, so it reads as document metadata
-       rather than another toolbar control. */
+       the title, and here the title is the .md file name. It sits at the top of
+       the document column, so the tree column can start with search right under
+       the toolbar. */
     g_title = mk(L"Edit", L"", WS_TABSTOP | ES_AUTOHSCROLL, 0, IDC_TITLE, g_fontTitle);
     SendMessageW(g_title, EM_SETCUEBANNER, TRUE, (LPARAM)L"无标题笔记");
     SendMessageW(g_title, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                  MAKELPARAM(S(2), S(6)));
     SetWindowSubclass(g_title, title_proc, 3, 0);
-    g_path = mk(L"Static", L"", SS_LEFT | SS_ENDELLIPSIS | SS_PATHELLIPSIS | SS_CENTERIMAGE, 0, IDC_PATH, g_fontSmall);
+    g_path = mk(L"Static", L"", SS_RIGHT | SS_ENDELLIPSIS | SS_CENTERIMAGE, 0, IDC_PATH, g_fontSmall);
     g_hdrLine = CreateWindowExW(0, L"Static", NULL, WS_CHILD | SS_ETCHEDHORZ,
                                 0, 0, 1, 1, g_main, (HMENU)(INT_PTR)IDC_HDRLINE,
                                 GetModuleHandleW(NULL), NULL);
@@ -3657,9 +3657,9 @@ static void create_ui(void)
 static void layout(void)
 {
     RECT rc;
-    int W, H, pad, headerH, toolbarH, statusH, treeW, contentTop, x, y;
-    int btnH, searchH, treeTop;
-    int editorX, editorW, previewX, previewW, editTop, editH;
+    int W, H, pad, toolbarH, titleRowH, statusH, treeW, contentTop, x, y;
+    int btnH, searchH, treeTop, sideTop;
+    int editorX, editorW, previewX, previewW, editTop, editH, rightW;
     int showChrome = g_focus ? 0 : 1;
     int showSide = (g_sideVisible && !g_focus) ? 1 : 0;
     int i;
@@ -3668,15 +3668,32 @@ static void layout(void)
     W = rc.right;
     H = rc.bottom;
     pad = S(14);
-    /* Two header rows, but no extra height: the action bar owns the top row
-       (same row as the four view buttons), and the document title/path sits
-       below it. This keeps the title visually attached to the document instead
-       of competing with the workspace controls. */
-    headerH = showChrome ? S(40) : 0;
+    /* The toolbar owns the top strip. Below it the window splits into two
+       columns: the tree column starts with search, while the document column
+       starts with title/path. The title therefore belongs to the page it
+       names, not to a full-width global header. */
     toolbarH = showChrome ? S(46) : 0;
+    titleRowH = showChrome ? S(34) : 0;
     statusH = showChrome ? S(26) : 0;
     btnH = S(28);
     searchH = S(26);
+
+    if (showSide) {
+        treeW = S(g_sideW);
+        if (treeW < S(170)) treeW = S(170);
+        {
+            int cap = (int)(W * 0.38);
+            if (cap > S(420)) cap = S(420);
+            if (treeW > cap) treeW = cap;
+        }
+    } else {
+        treeW = 0;
+    }
+    editorX = showSide ? (pad + treeW + S(10)) : pad;
+    rightW = W - pad - editorX;
+    if (rightW < S(120)) rightW = S(120);
+    sideTop = showChrome ? (toolbarH + S(6)) : S(6);
+    contentTop = showChrome ? (sideTop + titleRowH + S(4)) : S(6);
 
     {
         int autoW = S(84), autoGap = S(8), gap = S(4);
@@ -3684,18 +3701,23 @@ static void layout(void)
         int viewW = vw[0] + vw[1] + vw[2] + vw[3] + gap * 3;
         int autoX = W - pad - autoW;
         int viewX = autoX - autoGap - viewW;
-        int titleW = (W - pad * 2) / 3;
-        if (titleW < S(170)) titleW = S(170);
-        if (titleW > S(340)) titleW = S(340);
-        MoveWindow(g_title, pad, headerH + S(7), titleW, S(32), TRUE);
-        MoveWindow(g_path, pad + titleW + S(12), headerH + S(7),
-                   W - pad - (pad + titleW + S(12)), S(32), TRUE);
+        int titleW = rightW * 54 / 100;
+        int pathX, pathW;
+        if (titleW < S(180)) titleW = S(180);
+        if (titleW > S(420)) titleW = S(420);
+        if (titleW > rightW - S(100)) titleW = rightW - S(100);
+        if (titleW < S(100)) titleW = S(100);
+        pathX = editorX + titleW + S(12);
+        pathW = W - pad - pathX;
+        if (pathW < 0) pathW = 0;
+        MoveWindow(g_title, editorX, sideTop + S(2), titleW, S(30), TRUE);
+        MoveWindow(g_path, pathX, sideTop + S(1), pathW, S(32), TRUE);
         MoveWindow(g_chkAuto, autoX, S(6), autoW, btnH, TRUE);
         for (i = 0; i < 4; i++) {
             MoveWindow(g_viewBtn[i], viewX, S(6), vw[i], btnH, TRUE);
             viewX += vw[i] + gap;
         }
-        MoveWindow(g_hdrLine, pad, headerH - S(1), W - pad * 2, S(2), TRUE);
+        MoveWindow(g_hdrLine, editorX, sideTop + titleRowH - S(1), rightW, S(2), TRUE);
     }
 
     /* Action bar: open/sidebar/new/save + the six writing formats + image/more.
@@ -3739,29 +3761,12 @@ static void layout(void)
     }
 
     if (showSide) {
-        treeW = S(g_sideW);
-        if (treeW < S(170)) treeW = S(170);
-        {
-            int cap = (int)(W * 0.38);
-            if (cap > S(420)) cap = S(420);
-            if (treeW > cap) treeW = cap;
-        }
-    } else {
-        treeW = 0;
-    }
-
-    contentTop = headerH + toolbarH + S(6);
-    if (showSide) {
-        MoveWindow(g_search, pad, contentTop, treeW - S(46), searchH, TRUE);
-        MoveWindow(g_btnSearch, pad + treeW - S(42), contentTop, S(42), searchH, TRUE);
-        treeTop = contentTop + searchH + S(6);
+        MoveWindow(g_search, pad, sideTop, treeW - S(46), searchH, TRUE);
+        MoveWindow(g_btnSearch, pad + treeW - S(42), sideTop, S(42), searchH, TRUE);
+        treeTop = sideTop + searchH + S(6);
         MoveWindow(g_tree, pad, treeTop, treeW, H - statusH - treeTop - S(8), TRUE);
     }
 
-    editorX = showSide ? (pad + treeW + S(10)) : pad;
-    /* the search box belongs to the tree column; letting the editor start at the
-       same y reclaims its 32px across the full width instead of pushing the
-       document down for a control that is not even above it */
     editTop = contentTop;
     editH = H - statusH - editTop - S(8);
     if (editH < S(60)) editH = S(60);
