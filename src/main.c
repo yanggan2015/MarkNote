@@ -383,6 +383,22 @@ static int root_owning(const wchar_t *path)
     return best;
 }
 
+/* true when a saved current note still belongs to one of the roots we are
+   about to show; used to avoid carrying a stale note across --root. */
+static int path_in_roots(const wchar_t *path)
+{
+    int i;
+    if (!path || !path[0]) return 0;
+    for (i = 0; i < g_rootN; i++) {
+        if (g_roots[i].isFile) {
+            if (path_eq(path, g_roots[i].path)) return 1;
+        } else if (path_under(path, g_roots[i].path)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* human label for a path: "根名 / 子目录 / 文件.md" when inside a folder root */
 static void display_label(const wchar_t *full, wchar_t *out, int cap)
 {
@@ -4809,12 +4825,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
             place_add(g_argRoots[i], isFile);
         }
         if (!g_openOnStart[0]) {
-            /* Do not carry the previous workspace's "last note" into a new
-               root: it is not in the tree and makes the editor show a file
-               the user did not open. A single-file root opens that file. */
+            /* A saved note may still be valid when the same --root is opened
+               again; only drop it when it is outside every new root. A
+               single-file root opens that file instead. */
             if (g_rootN == 1 && g_roots[0].isFile)
                 _snwprintf(g_openOnStart, MAX_PATH_LEN, L"%s", g_roots[0].path);
-            else {
+            else if (g_curNote[0] && !path_in_roots(g_curNote)) {
                 g_curNote[0] = 0;
                 g_curNote2[0] = 0;
                 g_dirty = 0;
