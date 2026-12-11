@@ -103,14 +103,23 @@ def main():
     ed = rect(c.get("edit.markdown"))
     main_rect = call("/ui-tree")[1].get("main_rect", [0, 0, 0, 0])
     W = main_rect[2] - main_rect[0]
-    check("L2. 顶排工具+视图按钮，标题/路径下移一行",
-          abs(rect(c.get("lbl.title"))[1] - rect(c.get("lbl.path"))[1]) <= 6
-          and abs(rect(c.get("btn.view_edit"))[1] - rect(c.get("btn.open"))[1]) <= 6
-          and rect(c.get("lbl.title"))[1] - rect(c.get("btn.open"))[1] >= 20
-          and ed[1] - rect(c.get("lbl.title"))[1] >= 20,
-          f"open.y={rect(c.get('btn.open'))[1]} view.y={rect(c.get('btn.view_edit'))[1]} "
-          f"title.y={rect(c.get('lbl.title'))[1]} path.y={rect(c.get('lbl.path'))[1]} "
-          f"editor.dy={ed[1]-rect(c.get('lbl.title'))[1]}")
+    title_r = rect(c.get("lbl.title"))
+    path_r = rect(c.get("lbl.path"))
+    search_r = rect(c.get("edit.search"))
+    tree_r = rect(c.get("tree.notes"))
+    open_r = rect(c.get("btn.open"))
+    check("L2. 标题在右栏顶端，搜索框紧贴按钮排",
+          abs(title_r[1] - path_r[1]) <= 6
+          and abs(rect(c.get("btn.view_edit"))[1] - open_r[1]) <= 6
+          and title_r[1] - open_r[1] >= 20
+          and ed[1] - title_r[1] >= 20
+          and title_r[0] >= ed[0] - 2
+          and path_r[2] >= ed[2] - 30
+          and search_r[1] >= open_r[1]
+          and search_r[1] < tree_r[1]
+          and search_r[1] - open_r[1] <= 60,
+          f"open.y={open_r[1]} title={title_r} search={search_r} "
+          f"tree.y={tree_r[1]} path.right={path_r[2]} editor={ed}")
     share = (ed[2] - ed[0]) / W if W else 0
     check("L3. 默认编辑区占宽 >= 76%", share >= 0.76,
           f"editor={ed[2]-ed[0]}px window={W}px share={share:.0%}")
