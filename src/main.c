@@ -48,7 +48,7 @@ enum {
     IDC_ASSOC_SETTINGS, IDC_EDITOR2,
     IDC_IMG_MENU, IDC_MORE, IDC_SIDE_NARROW, IDC_SIDE_WIDE, IDC_SIDE_RESET,
     IDC_ZOOM_IN, IDC_ZOOM_OUT, IDC_PANE1, IDC_PANE2, IDC_SPLIT_HALF, IDC_SPLIT_EDIT,
-    IDC_TITLE_COMMIT, IDC_HDRLINE
+    IDC_TITLE_COMMIT, IDC_HDRLINE, IDC_RELOAD_EXTERNAL, IDC_OVERWRITE_EXTERNAL
 };
 
 #define IDT_SAVE     1
@@ -915,6 +915,7 @@ static void update_status(void)
 }
 
 static int save_note_direct(void);
+static int file_mtime(const wchar_t *full, FILETIME *ft);
 static void set_view(int mode);
 static void remember_disk_state(void);
 static void render_rendered(void);
@@ -925,7 +926,7 @@ static void load_settings(void);
 static void update_caption(void);
 static void rebuild_tree(void);
 static void tree_select_rel(const wchar_t *rel);
-static void remove_place(int idx);
+static int remove_place(int idx);
 static void open_path(const wchar_t *path);
 static void action_remove_from_list(void);
 static void action_restore_hidden(void);
@@ -1168,7 +1169,13 @@ static void load_note(const wchar_t *rel, int force)
     if (!rel || !rel[0]) return;
     if (!force && path_eq(g_curNote, rel)) return;
 
-    if (g_dirty && g_curNote[0]) save_note_direct();
+    /* Do not replace the editor with another note when the current buffer
+       could not be written. Returning keeps both the text and its path intact;
+       the status line already explains why the save failed. */
+    if (g_dirty && g_curNote[0] && !save_note_direct()) {
+        tree_select_rel(g_curNote);   /* put the tree caret back on the open note */
+        return;
+    }
 
     rel_to_full(rel, full, MAX_PATH_LEN);
     if (!read_text(full, &text)) {
@@ -1195,13 +1202,33 @@ static int save_note_direct(void)
 {
     wchar_t full[MAX_PATH_LEN], *text;
     int n;
+    FILETIME ft;
 
     if (!g_curNote[0]) return 0;
+    rel_to_full(g_curNote, full, MAX_PATH_LEN);
+    /* Never silently overwrite a file that changed on disk after we loaded it.
+       This check also runs for autosave, which is exactly the dangerous path. */
+    if (g_diskKnown) {
+        if (!file_mtime(full, &ft)) {
+            g_extWarned = 1;
+            set_label(g_status, L"冲突：磁盘文件已被删除，保存暂停（先处理冲突）");
+            return 0;
+        }
+        if (ft.dwLowDateTime != g_diskTime.dwLowDateTime ||
+            ft.dwHighDateTime != g_diskTime.dwHighDateTime) {
+            g_extWarned = 1;
+            set_label(g_status, L"冲突：磁盘文件已被外部修改，保存暂停（先处理冲突）");
+            return 0;
+        }
+    }
+    if (g_extWarned) {
+        set_label(g_status, L"冲突未处理：重新载入外部版本，或保留本地内容覆盖外部版本");
+        return 0;
+    }
     n = GetWindowTextLengthW(g_editor);
     text = (wchar_t *)malloc(sizeof(wchar_t) * (n + 8));
     if (!text) return 0;
     GetWindowTextW(g_editor, text, n + 1);
-    rel_to_full(g_curNote, full, MAX_PATH_LEN);
     if (!write_text(full, text)) {
         free(text);
         set_label(g_status, L"保存失败：文件被占用或目录不可写（内容仍在编辑器里）");
@@ -1226,7 +1253,7 @@ static void load_note2(const wchar_t *path)
     wchar_t full[MAX_PATH_LEN], *text;
 
     if (!path || !path[0]) return;
-    if (g_dirty2 && g_curNote2[0]) save_note2();
+    if (g_dirty2 && g_curNote2[0] && !save_note2()) return;
     rel_to_full(path, full, MAX_PATH_LEN);
     if (!read_text(full, &text)) {
         set_label(g_status, L"副栏读取失败：文件可能已被删除");
@@ -1261,6 +1288,15 @@ static int save_note2(void)
     free(text);
     g_dirty2 = 0;
     update_status();
+    return 1;
+}
+
+/* A destructive command must not continue with an unwritable buffer. Both
+   panes are checked because the operation may rebuild the whole tree. */
+static int save_all_dirty(void)
+{
+    if (g_dirty && g_curNote[0] && !save_note_direct()) return 0;
+    if (g_dual && g_dirty2 && g_curNote2[0] && !save_note2()) return 0;
     return 1;
 }
 
@@ -1401,7 +1437,10 @@ static void toggle_dual(int on)
         g_dual = 1;
         if (g_viewMode != 0) set_view(0);
     } else {
-        if (g_dirty2) save_note2();
+        if (g_dirty2 && !save_note2()) {
+            set_label(g_status, L"副栏保存失败，暂不关闭副栏");
+            return;
+        }
         g_dual = 0;
     }
     SendMessageW(g_main, WM_SIZE, 0, 0);
@@ -1500,9 +1539,51 @@ static void check_external_change(void)
         ui_bridge_log("external change reload: %ls", g_curNote);
     } else if (!g_extWarned) {
         g_extWarned = 1;
-        set_label(g_status, L"注意：磁盘文件已被外部修改，保存会覆盖外部版本");
+        set_label(g_status, L"冲突：磁盘文件已被外部修改。重新载入外部版本，或保留本地内容覆盖");
         ui_bridge_log("external change conflict: %ls", g_curNote);
     }
+}
+
+/* Two explicit ways out of a conflict. Neither is automatic: the user must
+   decide whether the disk version or the editor version wins. */
+static void reload_external_version(void)
+{
+    wchar_t full[MAX_PATH_LEN], *text = NULL;
+
+    if (!g_curNote[0]) { set_label(g_status, L"没有打开的笔记"); return; }
+    rel_to_full(g_curNote, full, MAX_PATH_LEN);
+    if (!read_text(full, &text)) {
+        set_label(g_status, L"重新载入失败：磁盘文件已删除或不可读");
+        return;
+    }
+    g_suppressChange = 1;
+    SetWindowTextW(g_editor, text);
+    g_suppressChange = 0;
+    free(text);
+    g_dirty = 0;
+    g_extWarned = 0;
+    g_diskKnown = 0;
+    remember_disk_state();
+    update_header();
+    update_status();
+    render_preview();
+    if (g_viewMode == 1 || g_viewMode == 3) render_rendered();
+    set_label(g_status, L"已重新载入磁盘上的外部版本");
+    ui_bridge_log("external reload: %ls", g_curNote);
+}
+
+static void overwrite_external_version(void)
+{
+    if (!g_curNote[0]) { set_label(g_status, L"没有打开的笔记"); return; }
+    g_extWarned = 0;
+    g_diskKnown = 0;   /* user explicitly chose the editor version */
+    if (!save_note_direct()) {
+        g_extWarned = 1;   /* keep the conflict gate closed */
+        g_diskKnown = 1;
+        return;
+    }
+    set_label(g_status, L"已保留本地内容，并覆盖磁盘上的外部版本");
+    ui_bridge_log("external overwrite: %ls", g_curNote);
 }
 
 static void undo_delete(void)
@@ -1593,7 +1674,7 @@ static void show_about(void)
 {
     wchar_t msg[1800];
     _snwprintf(msg, 1800,
-        L"MarkNote 墨记  1.9.2\n\n"
+        L"MarkNote 墨记  1.9.3\n\n"
         L"OneNote 式的 Markdown 笔记本：目录即结构，笔记就是磁盘上的 .md 文件。\n\n"
         L"已打开 %d 个位置（目录或单个 .md）：\n"
         L"  %s\n"
@@ -1643,6 +1724,10 @@ static void action_new_note(void)
     /* Ctrl+N while the title is being edited must keep the typed name on the
        old page before creating the next one */
     if (g_title && GetFocus() == g_title) title_commit();
+    if (!save_all_dirty()) {
+        set_label(g_status, L"新建已取消：当前笔记保存失败，内容仍在编辑器里");
+        return;
+    }
     _snwprintf(dirRel, MAX_REL, L"%s", g_curFolder[0] ? g_curFolder : g_root);
     rel_to_full(dirRel, full, MAX_PATH_LEN);
     if (!path_isdir(full)) {          /* selected a file -> create next to it */
@@ -1664,7 +1749,10 @@ static void action_new_note(void)
     else _snwprintf(rel, MAX_REL, L"%s", name);
 
     rel_to_full(rel, full, MAX_PATH_LEN);
-    write_text(full, L"");
+    if (!write_text(full, L"")) {
+        set_label(g_status, L"新建失败：目录不可写，或文件被占用");
+        return;
+    }
 
     _snwprintf(g_curFolder, MAX_REL, L"%s", dirRel);
     if (g_filter[0]) {
@@ -1672,6 +1760,8 @@ static void action_new_note(void)
         SetWindowTextW(g_search, L"");
     }
     _snwprintf(g_curNote, MAX_REL, L"%s", rel);
+    g_dirty = 0;
+    g_diskKnown = 0;
     rebuild_tree();
     tree_select_rel(rel);
     load_note(rel, 1);
@@ -1682,8 +1772,6 @@ static void action_new_note(void)
     SendMessageW(g_title, EM_SETSEL, 0, -1);
     set_label(g_status, L"输入标题，Enter 开始写正文 · 标题就是文件名");
     ui_bridge_log("new note: %ls", rel);
-    g_dirty = 1;
-    SetTimer(g_main, IDT_SAVE, 700, NULL);
 }
 
 static void begin_label_edit(HTREEITEM h)
@@ -1731,11 +1819,12 @@ static void action_new_folder(void)
     ui_bridge_log("new folder: %ls", rel);
 }
 
-static void move_to_trash(const wchar_t *rel)
+static int move_to_trash(const wchar_t *rel)
 {
     wchar_t full[MAX_PATH_LEN], trash[MAX_PATH_LEN], dest[MAX_PATH_LEN];
     SYSTEMTIME st;
     wchar_t stamp[80], name[400];
+    DWORD err;
 
     rel_to_full(rel, full, MAX_PATH_LEN);
     trash_dir_for(full, trash, MAX_PATH_LEN);
@@ -1750,8 +1839,14 @@ static void move_to_trash(const wchar_t *rel)
         _snwprintf(g_undoTo, MAX_PATH_LEN, L"%s", full);
         _snwprintf(g_undoRel, MAX_REL, L"%s", rel);
         g_canUndo = 1;
+        ui_bridge_log("trash: %ls", rel);
+        return 1;
     }
-    ui_bridge_log("trash: %ls", rel);
+    err = GetLastError();
+    set_label(g_status, L"删除失败：文件被占用或没有权限，磁盘文件没有动");
+    ui_bridge_log("trash failed: %ls err=%lu", rel, err);
+    (void)err;
+    return 0;
 }
 
 static void action_delete(void)
@@ -1761,31 +1856,44 @@ static void action_delete(void)
     wchar_t parentRel[MAX_REL];
 
     if (!n || !n->rel[0]) return;
+    if (!save_all_dirty()) {
+        set_label(g_status, L"删除已取消：当前笔记保存失败，内容仍在编辑器里");
+        return;
+    }
     if (n->isRoot) {
         if (!n->isDir) {
             /* a single-file place: deleting it means trashing the note */
-            move_to_trash(n->rel);
-            remove_place(root_index_of(n->rel));
+            if (!move_to_trash(n->rel)) return;
+            if (!remove_place(root_index_of(n->rel))) return;
             set_label(g_status, L"已把该文件移到 .trash，并从列表移除 · Ctrl+Alt+Z 撤销");
             return;
         }
         /* deleting a place would destroy a whole folder tree: only unlist it */
-        remove_place(root_index_of(n->rel));
+        if (!remove_place(root_index_of(n->rel))) return;
         set_label(g_status, L"已从列表移除该位置（磁盘上的文件没有动）");
         return;
     }
     rel_parent(n->rel, parentRel, MAX_REL);
-    move_to_trash(n->rel);
+    if (!move_to_trash(n->rel)) return;
     recent_remove(n->rel);      /* a recent shortcut must not outlive the file */
-    if (path_eq(g_curNote, n->rel)) {
+    if (g_curNote[0] &&
+        (path_eq(g_curNote, n->rel) || (n->isDir && path_under(g_curNote, n->rel)))) {
         g_curNote[0] = 0;
         SetWindowTextW(g_editor, L"");
-        update_header();
+        g_dirty = 0;
+        g_diskKnown = 0;
+    }
+    if (g_curNote2[0] &&
+        (path_eq(g_curNote2, n->rel) || (n->isDir && path_under(g_curNote2, n->rel)))) {
+        g_curNote2[0] = 0;
+        if (g_editor2 && IsWindow(g_editor2)) SetWindowTextW(g_editor2, L"");
+        g_dirty2 = 0;
     }
     _snwprintf(g_curFolder, MAX_REL, L"%s", parentRel);
     rebuild_tree();
+    update_header();
     update_status();
-    if (g_canUndo) set_label(g_status, L"已移到 .trash · 撤销：编辑菜单 或 Ctrl+Alt+Z");
+    set_label(g_status, L"已移到 .trash · 撤销：编辑菜单 或 Ctrl+Alt+Z");
 }
 
 static void action_rename(void)
@@ -1876,11 +1984,14 @@ static int place_add(const wchar_t *path, int isFile)
     return i;
 }
 
-static void remove_place(int idx)
+static int remove_place(int idx)
 {
     int i;
-    if (idx < 0 || idx >= g_rootN) return;
-    if (g_dirty && g_curNote[0]) save_note_direct();
+    if (idx < 0 || idx >= g_rootN) return 0;
+    if (!save_all_dirty()) {
+        set_label(g_status, L"移出已取消：当前笔记保存失败，内容仍在编辑器里");
+        return 0;
+    }
     {
         const wchar_t *gone = g_roots[idx].path;
         _snwprintf(g_lastRemoved, MAX_PATH_LEN, L"%s", gone);
@@ -1890,6 +2001,12 @@ static void remove_place(int idx)
             g_curNote[0] = 0;
             SetWindowTextW(g_editor, L"");
             g_dirty = 0;
+            g_diskKnown = 0;
+        }
+        if (g_curNote2[0] && path_under(g_curNote2, gone)) {
+            g_curNote2[0] = 0;
+            if (g_editor2 && IsWindow(g_editor2)) SetWindowTextW(g_editor2, L"");
+            g_dirty2 = 0;
         }
         if (g_curFolder[0] && path_under(g_curFolder, gone)) g_curFolder[0] = 0;
         for (i = idx; i < g_rootN - 1; i++) g_roots[i] = g_roots[i + 1];
@@ -1901,6 +2018,7 @@ static void remove_place(int idx)
     update_status();
     update_caption();
     save_settings();
+    return 1;
 }
 
 /* add a folder or a single .md file to the workspace and show it */
@@ -2019,6 +2137,10 @@ static void action_remove_from_list(void)
     TNode *n = node_of(sel);
 
     if (!n || !n->rel[0]) return;
+    if (!save_all_dirty()) {
+        set_label(g_status, L"移出已取消：当前笔记保存失败，内容仍在编辑器里");
+        return;
+    }
     if (n->isRecent) {
         /* unlisting a shortcut means unlisting the file it points at, so the
            entry does not immediately reappear under 最近打开 */
@@ -2028,7 +2150,13 @@ static void action_remove_from_list(void)
             g_curNote[0] = 0;
             SetWindowTextW(g_editor, L"");
             g_dirty = 0;
+            g_diskKnown = 0;
             update_header();
+        }
+        if (g_curNote2[0] && path_eq(g_curNote2, n->rel)) {
+            g_curNote2[0] = 0;
+            if (g_editor2 && IsWindow(g_editor2)) SetWindowTextW(g_editor2, L"");
+            g_dirty2 = 0;
         }
         rebuild_tree();
         update_status();
@@ -2037,7 +2165,7 @@ static void action_remove_from_list(void)
         return;
     }
     if (n->isRoot) {
-        remove_place(root_index_of(n->rel));
+        if (!remove_place(root_index_of(n->rel))) return;
         set_label(g_status, L"已从列表移除该位置（磁盘上的文件没有动）");
         return;
     }
@@ -2057,7 +2185,13 @@ static void action_remove_from_list(void)
         g_curNote[0] = 0;
         SetWindowTextW(g_editor, L"");
         g_dirty = 0;
+        g_diskKnown = 0;
         update_header();
+    }
+    if (g_curNote2[0] && path_under(g_curNote2, n->rel)) {
+        g_curNote2[0] = 0;
+        if (g_editor2 && IsWindow(g_editor2)) SetWindowTextW(g_editor2, L"");
+        g_dirty2 = 0;
     }
     rebuild_tree();
     update_status();
@@ -3404,10 +3538,11 @@ static void create_ui(void)
         struct { int id; const char *name; } cmds[] = {
             {IDC_ZOOM_IN, "cmd.zoom_in"}, {IDC_ZOOM_OUT, "cmd.zoom_out"},
             {IDC_SIDE_NARROW, "cmd.side_narrow"}, {IDC_SIDE_WIDE, "cmd.side_wide"},
-            {IDC_SIDE_RESET, "cmd.side_reset"}, {IDC_SPLIT_HALF, "cmd.split_half"}, {IDC_SPLIT_EDIT, "cmd.split_edit"}
+            {IDC_SIDE_RESET, "cmd.side_reset"}, {IDC_SPLIT_HALF, "cmd.split_half"}, {IDC_SPLIT_EDIT, "cmd.split_edit"},
+            {IDC_RELOAD_EXTERNAL, "cmd.reload_external"}, {IDC_OVERWRITE_EXTERNAL, "cmd.overwrite_external"}
         };
         int ci;
-        for (ci = 0; ci < 7; ci++) {
+        for (ci = 0; ci < (int)(sizeof(cmds) / sizeof(cmds[0])); ci++) {
             HWND hb = CreateWindowExW(0, L"Button", L"", WS_CHILD, 0, 0, 1, 1, g_main,
                                       (HMENU)(INT_PTR)cmds[ci].id, GetModuleHandleW(NULL), NULL);
             ui_bridge_register(hb, cmds[ci].name);
@@ -4024,6 +4159,8 @@ static HMENU build_menu(void)
     AppendMenuW(f, MF_SEPARATOR, 0, NULL);
     AppendMenuW(f, MF_STRING, IDC_OPEN, L"打开目录加入工作区…\tCtrl+O");
     AppendMenuW(f, MF_STRING, IDC_OPENFILE, L"打开 Markdown 文件…\tCtrl+Shift+O");
+    AppendMenuW(f, MF_STRING, IDC_RELOAD_EXTERNAL, L"重新载入外部版本（放弃本地修改）");
+    AppendMenuW(f, MF_STRING, IDC_OVERWRITE_EXTERNAL, L"保留本地内容并覆盖外部版本");
     AppendMenuW(f, MF_STRING, IDC_REMOVE_LIST, L"从列表移除当前选中项\tCtrl+Shift+Delete");
     AppendMenuW(f, MF_STRING, IDC_RESTORE_PLACE, L"恢复上次移除的位置");
     AppendMenuW(f, MF_STRING, IDC_RESTORE_HIDDEN, L"恢复从列表移除的项");
@@ -4502,6 +4639,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         case IDC_OPEN: action_open_folder(); break;
         case IDC_OPENFILE: action_open_file(); break;
+        case IDC_RELOAD_EXTERNAL: reload_external_version(); break;
+        case IDC_OVERWRITE_EXTERNAL: overwrite_external_version(); break;
         case IDC_REMOVE_LIST: action_remove_from_list(); break;
         case IDC_RESTORE_HIDDEN: action_restore_hidden(); break;
         case IDC_RESTORE_PLACE: action_restore_place(); break;
@@ -4735,8 +4874,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* a title typed but not yet Entered must become the file name before
            the window disappears */
         if (g_title && IsWindow(g_title)) title_commit();
-        if (g_dirty && g_curNote[0]) save_note_direct();
-        if (g_dirty2 && g_curNote2[0]) save_note2();
+        if (g_dirty && g_curNote[0] && !save_note_direct()) {
+            if (MessageBoxW(hwnd, L"当前笔记保存失败或存在磁盘冲突。\n"
+                                  L"现在退出会丢失编辑器里尚未保存的内容。仍要退出吗？",
+                            L"MarkNote", MB_YESNO | MB_ICONWARNING) != IDYES)
+                return 0;
+            g_dirty = 0;
+        }
+        if (g_dirty2 && g_curNote2[0] && !save_note2()) {
+            if (MessageBoxW(hwnd, L"副栏笔记保存失败。\n"
+                                  L"现在退出会丢失副栏里尚未保存的内容。仍要退出吗？",
+                            L"MarkNote", MB_YESNO | MB_ICONWARNING) != IDYES)
+                return 0;
+            g_dirty2 = 0;
+        }
         save_settings();
         ui_bridge_stop();
         DestroyWindow(hwnd);
