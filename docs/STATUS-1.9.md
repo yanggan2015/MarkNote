@@ -22,6 +22,7 @@
 | 11 | 单文件位置改名后 root / 树根 / 标题同步 | 手工验证 `C:\mn-single\solo.md` → `solo-renamed.md` |
 | 12 | `F2` 当前页进入标题框；文件夹仍是树内联改名 | 真实键盘验证 F2 焦点到标题 |
 | 13 | 版本 1.9.0.0，0 warning / 0 error | `build\MarkNote.exe`，1,311,725 B |
+| 14 | 绿色包与精简版 | `dist\MarkNote-1.9.0-win64.zip`，1,888,315 B；`MarkNote-slim.exe` 1,091,545 B |
 
 ### 回归
 
@@ -48,5 +49,5 @@
 
 1. 把改名加入撤销栈（与删除共用 `Ctrl+Alt+Z`）。
 2. 修文件夹改名时同步 `g_curNote` / `g_curNote2` / recent。
-3. 打 1.9 绿色包与安装器。
+3. 安装器未做；1.9 绿色包已生成：`dist\MarkNote-1.9.0-win64.zip`。
 4. 用真实鼠标逐项走查标题选择、双击树改名、双栏切换。
