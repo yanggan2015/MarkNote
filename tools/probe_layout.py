@@ -103,13 +103,14 @@ def main():
     ed = rect(c.get("edit.markdown"))
     main_rect = call("/ui-tree")[1].get("main_rect", [0, 0, 0, 0])
     W = main_rect[2] - main_rect[0]
-    check("L2. 标题/路径同一行 + 46px 顶栏 + 40px 工具条",
+    check("L2. 顶排工具+视图按钮，标题/路径下移一行",
           abs(rect(c.get("lbl.title"))[1] - rect(c.get("lbl.path"))[1]) <= 6
-          and rect(c.get("btn.open"))[1] - rect(c.get("lbl.title"))[1] <= 48
-          and ed[1] - rect(c.get("btn.open"))[1] <= 42,
+          and abs(rect(c.get("btn.view_edit"))[1] - rect(c.get("btn.open"))[1]) <= 6
+          and rect(c.get("lbl.title"))[1] - rect(c.get("btn.open"))[1] >= 20
+          and ed[1] - rect(c.get("lbl.title"))[1] >= 20,
+          f"open.y={rect(c.get('btn.open'))[1]} view.y={rect(c.get('btn.view_edit'))[1]} "
           f"title.y={rect(c.get('lbl.title'))[1]} path.y={rect(c.get('lbl.path'))[1]} "
-          f"toolbar.dy={rect(c.get('btn.open'))[1]-rect(c.get('lbl.title'))[1]} "
-          f"editor.dy={ed[1]-rect(c.get('btn.open'))[1]}")
+          f"editor.dy={ed[1]-rect(c.get('lbl.title'))[1]}")
     share = (ed[2] - ed[0]) / W if W else 0
     check("L3. 默认编辑区占宽 >= 76%", share >= 0.76,
           f"editor={ed[2]-ed[0]}px window={W}px share={share:.0%}")

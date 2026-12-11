@@ -48,7 +48,7 @@ enum {
     IDC_ASSOC_SETTINGS, IDC_EDITOR2,
     IDC_IMG_MENU, IDC_MORE, IDC_SIDE_NARROW, IDC_SIDE_WIDE, IDC_SIDE_RESET,
     IDC_ZOOM_IN, IDC_ZOOM_OUT, IDC_PANE1, IDC_PANE2, IDC_SPLIT_HALF, IDC_SPLIT_EDIT,
-    IDC_TITLE_COMMIT
+    IDC_TITLE_COMMIT, IDC_HDRLINE
 };
 
 #define IDT_SAVE     1
@@ -73,6 +73,7 @@ typedef struct { wchar_t path[MAX_PATH_LEN]; int isFile; } RootItem;
 
 static HWND g_main, g_tree, g_editor, g_preview, g_search, g_btnSearch;
 static HWND g_title, g_path, g_status, g_tip, g_btnMode, g_chkAuto, g_btnMore, g_btnImgMenu;
+static HWND g_hdrLine;
 static HWND g_btnNewNote, g_btnNewFolder, g_btnSave, g_btnRename, g_btnDelete;
 static HWND g_btOpen, g_btSide, g_btnRender, g_rendered, g_btnImage, g_btnPaste;
 static HWND g_viewBtn[4];
@@ -1592,7 +1593,7 @@ static void show_about(void)
 {
     wchar_t msg[1800];
     _snwprintf(msg, 1800,
-        L"MarkNote 墨记  1.9.1\n\n"
+        L"MarkNote 墨记  1.9.2\n\n"
         L"OneNote 式的 Markdown 笔记本：目录即结构，笔记就是磁盘上的 .md 文件。\n\n"
         L"已打开 %d 个位置（目录或单个 .md）：\n"
         L"  %s\n"
@@ -3296,14 +3297,18 @@ static void create_ui(void)
     g_brushPane = CreateSolidBrush(RGB(246, 247, 249));
 
     /* The page title is an edit field, not a label: OneNote's Ctrl+N lands in
-       the title, and here the title is the .md file name. It stays in the
-       46px header so it costs the document no extra vertical space. */
+       the title, and here the title is the .md file name. It sits on its own
+       row under the workspace action bar, so it reads as document metadata
+       rather than another toolbar control. */
     g_title = mk(L"Edit", L"", WS_TABSTOP | ES_AUTOHSCROLL, 0, IDC_TITLE, g_fontTitle);
     SendMessageW(g_title, EM_SETCUEBANNER, TRUE, (LPARAM)L"无标题笔记");
     SendMessageW(g_title, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                  MAKELPARAM(S(2), S(6)));
     SetWindowSubclass(g_title, title_proc, 3, 0);
     g_path = mk(L"Static", L"", SS_LEFT | SS_ENDELLIPSIS | SS_PATHELLIPSIS | SS_CENTERIMAGE, 0, IDC_PATH, g_fontSmall);
+    g_hdrLine = CreateWindowExW(0, L"Static", NULL, WS_CHILD | SS_ETCHEDHORZ,
+                                0, 0, 1, 1, g_main, (HMENU)(INT_PTR)IDC_HDRLINE,
+                                GetModuleHandleW(NULL), NULL);
 
     g_btOpen = mkbtn(L"打开目录", IDC_OPEN);
     g_btSide = mkbtn(L"目录", IDC_SIDEBAR);
@@ -3528,10 +3533,12 @@ static void layout(void)
     W = rc.right;
     H = rc.bottom;
     pad = S(14);
-    /* one 46px header instead of two stacked rows: the title and the path share
-       a line, which gives every pixel below it to the document */
-    headerH = showChrome ? S(46) : 0;
-    toolbarH = showChrome ? S(40) : 0;
+    /* Two header rows, but no extra height: the action bar owns the top row
+       (same row as the four view buttons), and the document title/path sits
+       below it. This keeps the title visually attached to the document instead
+       of competing with the workspace controls. */
+    headerH = showChrome ? S(40) : 0;
+    toolbarH = showChrome ? S(46) : 0;
     statusH = showChrome ? S(26) : 0;
     btnH = S(28);
     searchH = S(26);
@@ -3540,42 +3547,61 @@ static void layout(void)
         int autoW = S(84), autoGap = S(8), gap = S(4);
         int vw[4] = { S(54), S(54), S(64), S(54) };
         int viewW = vw[0] + vw[1] + vw[2] + vw[3] + gap * 3;
-        int ctlW = autoW + autoGap + viewW;
-        int titleW = (W - pad * 2 - ctlW - S(16)) / 2;
         int autoX = W - pad - autoW;
         int viewX = autoX - autoGap - viewW;
+        int titleW = (W - pad * 2) / 3;
         if (titleW < S(170)) titleW = S(170);
         if (titleW > S(340)) titleW = S(340);
-        MoveWindow(g_title, pad, S(7), titleW, S(32), TRUE);
-        MoveWindow(g_path, pad + titleW + S(12), S(7),
-                   W - pad - (pad + titleW + S(12)) - ctlW - S(10), S(32), TRUE);
-        MoveWindow(g_chkAuto, autoX, S(9), autoW, S(28), TRUE);
+        MoveWindow(g_title, pad, headerH + S(7), titleW, S(32), TRUE);
+        MoveWindow(g_path, pad + titleW + S(12), headerH + S(7),
+                   W - pad - (pad + titleW + S(12)), S(32), TRUE);
+        MoveWindow(g_chkAuto, autoX, S(6), autoW, btnH, TRUE);
         for (i = 0; i < 4; i++) {
-            MoveWindow(g_viewBtn[i], viewX, S(9), vw[i], S(28), TRUE);
+            MoveWindow(g_viewBtn[i], viewX, S(6), vw[i], btnH, TRUE);
             viewX += vw[i] + gap;
         }
+        MoveWindow(g_hdrLine, pad, headerH - S(1), W - pad * 2, S(2), TRUE);
     }
 
-    /* toolbar: 13 controls in five groups. Rename/Delete moved into ⋯ because
-       they are rare and destructive, and 引用/链接/贴图 live there too; the
-       eight-format row shrank to the six you press while writing. */
-    y = headerH;
+    /* Action bar: open/sidebar/new/save + the six writing formats + image/more.
+       At narrow widths the gaps and a few labels compress so this row never
+       collides with the view buttons on the right. */
+    y = 0;
     x = pad;
-    MoveWindow(g_btOpen, x, y + S(6), S(74), btnH, TRUE); x += S(74) + S(6);
-    MoveWindow(g_btSide, x, y + S(6), S(52), btnH, TRUE); x += S(52) + S(14);
-    MoveWindow(g_btnNewNote, x, y + S(6), S(86), btnH, TRUE); x += S(86) + S(6);
-    MoveWindow(g_btnNewFolder, x, y + S(6), S(100), btnH, TRUE); x += S(100) + S(14);
-    MoveWindow(g_btnSave, x, y + S(6), S(50), btnH, TRUE); x += S(50) + S(16);
     {
-        int w[6] = {34, 34, 28, 28, 40, 40};
-        for (i = 0; i < 6; i++) {
-            MoveWindow(g_fmt[i], x, y + S(6), S(w[i]), btnH, TRUE);
-            x += S(w[i]) + S(5);
+        int compact = (W < S(1180));
+        int openW = compact ? S(68) : S(74);
+        int sideW = compact ? S(46) : S(52);
+        int newW = compact ? S(78) : S(86);
+        int folderW = compact ? S(92) : S(100);
+        int saveW = compact ? S(46) : S(50);
+        int imgW = compact ? S(52) : S(58);
+        int moreW = compact ? S(30) : S(34);
+        int gap1 = compact ? S(4) : S(6);
+        int gap2 = compact ? S(8) : S(14);
+        int gap3 = compact ? S(8) : S(16);
+        int fw[6];
+        int fg = compact ? S(4) : S(5);
+        if (compact) {
+            fw[0] = S(32); fw[1] = S(32); fw[2] = S(26);
+            fw[3] = S(26); fw[4] = S(36); fw[5] = S(36);
+        } else {
+            fw[0] = S(34); fw[1] = S(34); fw[2] = S(28);
+            fw[3] = S(28); fw[4] = S(40); fw[5] = S(40);
         }
+        MoveWindow(g_btOpen, x, y + S(6), openW, btnH, TRUE); x += openW + gap1;
+        MoveWindow(g_btSide, x, y + S(6), sideW, btnH, TRUE); x += sideW + gap2;
+        MoveWindow(g_btnNewNote, x, y + S(6), newW, btnH, TRUE); x += newW + gap1;
+        MoveWindow(g_btnNewFolder, x, y + S(6), folderW, btnH, TRUE); x += folderW + gap2;
+        MoveWindow(g_btnSave, x, y + S(6), saveW, btnH, TRUE); x += saveW + gap3;
+        for (i = 0; i < 6; i++) {
+            MoveWindow(g_fmt[i], x, y + S(6), fw[i], btnH, TRUE);
+            x += fw[i] + fg;
+        }
+        x += S(4);
+        MoveWindow(g_btnImgMenu, x, y + S(6), imgW, btnH, TRUE); x += imgW + gap1;
+        MoveWindow(g_btnMore, x, y + S(6), moreW, btnH, TRUE);
     }
-    x += S(6);
-    MoveWindow(g_btnImgMenu, x, y + S(6), S(58), btnH, TRUE); x += S(58) + S(6);
-    MoveWindow(g_btnMore, x, y + S(6), S(34), btnH, TRUE);
 
     if (showSide) {
         treeW = S(g_sideW);
@@ -3661,6 +3687,7 @@ static void layout(void)
 
     ShowWindow(g_title, showChrome ? SW_SHOW : SW_HIDE);
     ShowWindow(g_path, showChrome ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_hdrLine, showChrome ? SW_SHOW : SW_HIDE);
     for (i = 0; i < 4; i++)
         ShowWindow(g_viewBtn[i], showChrome ? SW_SHOW : SW_HIDE);
     ShowWindow(g_chkAuto, showChrome ? SW_SHOW : SW_HIDE);
@@ -4961,13 +4988,3 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     }
     return (int)msg.wParam;
 }
-
-
-
-
-
-
-
-
-
-
